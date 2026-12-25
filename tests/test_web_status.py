@@ -204,3 +204,24 @@ def test_feed_missing_file_503(feed_client, settings):
     if path.exists():
         path.unlink()
     assert c.get("/feed/whitelist.txt").status_code == 503
+
+
+def test_feed_ipv4_mapped_peer_matches_ipv4_list(feed_client, settings):
+    write_feed(settings)
+    enable_feed(settings, ips=["10.0.0.0/8"])
+    assert feed_client("::ffff:10.1.2.3").get("/feed/whitelist.txt").status_code == 200
+    assert feed_client("::ffff:192.0.2.1").get("/feed/whitelist.txt").status_code == 403
+
+
+def test_feed_xff_from_untrusted_peer_ignored(feed_client, settings):
+    write_feed(settings)
+    enable_feed(settings, ips=["10.0.0.0/8"])
+    settings.trusted_proxies = ["172.28.0.10/32"]
+    c = feed_client("192.0.2.1")
+    assert c.get("/feed/whitelist.txt", headers={"X-Forwarded-For": "10.1.2.3"}).status_code == 403
+    proxy = feed_client("::ffff:172.28.0.10")
+    assert proxy.get("/feed/whitelist.txt",
+                     headers={"X-Forwarded-For": "10.1.2.3"}).status_code == 200
+    assert proxy.get("/feed/whitelist.txt",
+                     headers={"X-Forwarded-For": "192.0.2.1"}).status_code == 403
+    settings.trusted_proxies = []

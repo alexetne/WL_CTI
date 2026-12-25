@@ -19,6 +19,7 @@ from sqlalchemy import select
 from markupsafe import Markup, escape
 
 from app import policy
+from app.netutil import unmap_address, unmap_network
 from app.config import Settings, get_settings
 from app.db import get_db
 from app.models import AppState, Session, User
@@ -71,7 +72,7 @@ def _ip_or_none(value: str):
     elif value.count(":") == 1:
         value = value.split(":", 1)[0]
     try:
-        return ipaddress.ip_address(value)
+        return unmap_address(ipaddress.ip_address(value))  # ::ffff:a.b.c.d -> a.b.c.d
     except ValueError:
         return None
 
@@ -83,15 +84,16 @@ def client_ip(request: Request, settings: Settings) -> str:
     nets = []
     for p in settings.trusted_proxies:
         try:
-            nets.append(ipaddress.ip_network(p.strip(), strict=False))
+            nets.append(unmap_network(ipaddress.ip_network(p.strip(), strict=False)))
         except ValueError:
             continue
 
     def trusted(addr) -> bool:
         return addr is not None and any(addr.version == n.version and addr in n for n in nets)
 
-    if not trusted(_ip_or_none(host)):
-        return host
+    peer = _ip_or_none(host)
+    if not trusted(peer):
+        return str(peer) if peer is not None else host
     xff = request.headers.get("x-forwarded-for", "")
     for part in reversed([p for p in xff.split(",") if p.strip()]):
         addr = _ip_or_none(part)
@@ -99,7 +101,7 @@ def client_ip(request: Request, settings: Settings) -> str:
             return host  # valeur invalide : on ne la recopie pas dans les journaux
         if not trusted(addr):
             return str(addr)
-    return host
+    return str(peer)
 
 
 # ------------------------------------------------------------- limite par IP

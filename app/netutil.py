@@ -28,13 +28,37 @@ def format_network(net: Network) -> str:
     return str(net)
 
 
+_MAPPED_PREFIX = 0xFFFF  # ::ffff:0:0/96 : 80 bits à 0, 16 bits à 1, puis l'IPv4
+
+
+def unmap_network(net: Network) -> Network:
+    """Réseau inclus dans ::ffff:0:0/96 -> réseau IPv4 équivalent (préfixe - 96) ; sinon
+    inchangé. Calcul explicite, identique quelle que soit la version de Python."""
+    if (net.version == 6 and net.prefixlen >= 96
+            and int(net.network_address) >> 32 == _MAPPED_PREFIX):
+        return IPv4Network((int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96))
+    return net
+
+
+def unmap_address(addr):
+    """Adresse IPv4 mappée en IPv6 (::ffff:a.b.c.d) -> adresse IPv4 ; sinon inchangée."""
+    if addr is not None and addr.version == 6 and int(addr) >> 32 == _MAPPED_PREFIX:
+        return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    return addr
+
+
 def normalize(raw: str) -> tuple[str, Network, bool]:
     stripped = raw.strip()
     if "%" in stripped:
         raise ValueError(f"identifiant de zone non autorisé : {stripped}")
-    net = ipaddress.ip_network(stripped, strict=False)
+    net = unmap_network(ipaddress.ip_network(stripped, strict=False))
     value = format_network(net)
     return value, net, value != stripped
+
+
+def is_mapped_input(raw: str, net: Network) -> bool:
+    """La saisie était-elle une forme IPv6 convertie en IPv4 par `normalize` ?"""
+    return net.version == 4 and ":" in raw
 
 
 def _special_and_broad(net: Network, warn_v4: int, warn_v6: int) -> list[Warn]:
@@ -136,7 +160,10 @@ def parse_batch(text: str, existing_values: list[str], warn_v4: int, warn_v6: in
         warns = ([_covered_by(value, o) for o in index.supernets(net)]
                  + [_covers(value, o) for o in index.subnets(net)]
                  + _special_and_broad(net, warn_v4, warn_v6))
-        if changed:
+        if changed and is_mapped_input(raw, net):
+            warns.insert(0, Warn("NORMALIZED", f"{raw} (IPv4 mappée en IPv6) a été converti en "
+                                               f"IPv4 : {value}."))
+        elif changed:
             warns.insert(0, Warn("NORMALIZED", f"{raw} a été normalisé en {value}."))
         seen.add(value)
         index.add(net)

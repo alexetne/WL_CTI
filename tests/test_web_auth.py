@@ -279,6 +279,15 @@ def test_xff_only_trusted_from_proxy(settings):
     assert client_ip(_req("10.1.1.1", "1.2.3.4"), settings) == "10.1.1.1"
 
 
+def test_xff_trust_with_ipv4_mapped_peer(settings):
+    settings.trusted_proxies = ["172.28.0.10/32"]
+    # le proxy vu en IPv4 mappée (socket double pile) reste reconnu
+    assert client_ip(_req("::ffff:172.28.0.10", "1.2.3.4"), settings) == "1.2.3.4"
+    assert client_ip(_req("::ffff:203.0.113.9", "1.2.3.4"), settings) == "203.0.113.9"
+    assert client_ip(_req("172.28.0.10", "::ffff:5.6.7.8"), settings) == "5.6.7.8"
+    settings.trusted_proxies = []
+
+
 def test_static_served_and_secure_cookie(client, make_user, settings):
     assert client.get("/static/htmx.min.js").status_code == 200
     assert client.get("/static/app.css").status_code == 200

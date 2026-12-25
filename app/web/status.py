@@ -15,6 +15,7 @@ from app import exporter, jobs, mailer
 from app.config import Settings, get_settings
 from app.db import get_db
 from app.models import AppState, User
+from app.netutil import unmap_address, unmap_network
 from app.timeutil import utcnow
 from app.web.deps import client_ip, render, require
 from app.web.entries import page_context
@@ -103,12 +104,12 @@ def _ip_allowed(ip: str, allowed: list[str]) -> bool:
     """IP dans FEED_ALLOWED_IPS (IP ou CIDR) ? Liste vide : tout est refusé (§5.4 : l'accès
     est limité par cette liste)."""
     try:
-        addr = ipaddress.ip_address(ip)
+        addr = unmap_address(ipaddress.ip_address(ip))
     except ValueError:
         return False
     for raw in allowed:
         try:
-            net = ipaddress.ip_network(raw.strip(), strict=False)
+            net = unmap_network(ipaddress.ip_network(raw.strip(), strict=False))
         except ValueError:
             logger.warning("FEED_ALLOWED_IPS : valeur ignorée %r", raw)
             continue

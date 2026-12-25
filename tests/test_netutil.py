@@ -105,3 +105,35 @@ def test_render_excludes_v6():
 
 def test_render_empty():
     assert render_file([], True) == ""
+
+
+@pytest.mark.parametrize("raw,value", [
+    ("::ffff:10.1.2.3", "10.1.2.3"),
+    ("::ffff:10.1.2.3/128", "10.1.2.3"),
+    ("::ffff:0.0.0.0/96", "0.0.0.0/0"),
+    ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+    ("::FFFF:192.168.1.9/120", "192.168.1.0/24"),
+    ("::ffff:a01:203", "10.1.2.3"),
+])
+def test_ipv4_mapped_converted(raw, value):
+    v, n, changed = normalize(raw)
+    assert (v, n.version, changed) == (value, 4, True)
+
+
+@pytest.mark.parametrize("raw", ["::ffff:0:0/95", "::/0", "2001:db8::1", "::1", "64:ff9b::a01:203"])
+def test_not_mapped_stays_ipv6(raw):
+    assert normalize(raw)[1].version == 6
+
+
+def test_mapped_warning_in_batch():
+    out = parse_batch("::ffff:10.0.0.1\n10.0.0.1", [], 16, 48)
+    assert out[0].value == "10.0.0.1" and "converti en IPv4" in out[0].warnings[0].message
+    assert out[1].status == "duplicate"
+
+
+def test_unmap_address():
+    import ipaddress
+    from app.netutil import unmap_address
+    assert str(unmap_address(ipaddress.ip_address("::ffff:1.2.3.4"))) == "1.2.3.4"
+    assert str(unmap_address(ipaddress.ip_address("2001:db8::1"))) == "2001:db8::1"
+    assert str(unmap_address(ipaddress.ip_address("1.2.3.4"))) == "1.2.3.4"
