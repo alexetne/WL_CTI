@@ -349,7 +349,8 @@ def entries_list(request: Request, q: str = "", kind: str = "", mine: str = "", 
 # ---------------------------------------------------------------------- détail
 
 def _history(db, user: User, entry: Entry) -> list[dict]:
-    """Historique d'audit de la valeur : lignes dont `target` est la valeur de l'entrée.
+    """Historique d'audit de la valeur : événements `entry.*` dont `target` est la valeur de
+    l'entrée (un périmètre de même valeur, `scope.*`, n'y figure pas).
 
     Tous les événements d'entrée (ajout, doublon, prolongation, revue, retrait, expiration,
     escalade) portent `target = value`. On ne cherche volontairement pas dans `details` : un
@@ -357,7 +358,8 @@ def _history(db, user: User, entry: Entry) -> list[dict]:
     correspondances. Si la valeur a été ajoutée plusieurs fois (retirée puis rajoutée),
     l'historique de la valeur les regroupe. Chaque ligne passe par `policy.can_read_log` :
     l'historique n'est montré qu'à ceux qui ont le droit de lire ces journaux."""
-    rows = db.scalars(select(AuditLog).where(AuditLog.target == entry.value)
+    rows = db.scalars(select(AuditLog).where(AuditLog.target == entry.value,
+                                             AuditLog.action.like("entry.%"))
                       .order_by(AuditLog.ts.desc(), AuditLog.id.desc()).limit(200)).all()
     rights = policy.rights_of(user)
     ids = policy.team_user_ids(user) if "log.read_team" in rights.perms else None

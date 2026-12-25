@@ -395,3 +395,14 @@ def test_os_permission_error_is_not_a_403(client, db, make_user, make_team, monk
     r = client.post("/entries", headers=hx(tok),
                     data={"values": "10.10.1.9", "ttl": "7", "reason": "x"})
     assert r.status_code == 200 and "Erreur système" in r.text and "/srv/secret" not in r.text
+
+
+def test_detail_history_only_entry_events(client, db, make_user, make_team):
+    team = make_team(scopes=["10.0.0.0/8"])
+    boss = mk(make_user, role="Admin", teams=[team])
+    e = entry(db, make_user, "10.10.0.0/16", author=boss, team_id=team.id)
+    log(db, boss, e.value, "entry.added")
+    log(db, boss, e.value, "scope.added")  # périmètre de même valeur : pas l'entrée
+    login(client, boss)
+    h = history_html(client, e.id)
+    assert "<td>Ajoutée</td>" in h and "scope.added" not in h

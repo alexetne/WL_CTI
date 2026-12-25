@@ -130,16 +130,17 @@ def logs_csv(request: Request, user: User = Depends(require("log.export")), db=D
     except ValueError:
         db.commit()
         return RedirectResponse("/logs?" + _qs(filters), status_code=303)
-    found = db.scalars(stmt.order_by(AuditLog.ts.desc(), AuditLog.id.desc())
+    cols = stmt.with_only_columns(AuditLog.ts, AuditLog.actor_label, AuditLog.action,
+                                  AuditLog.target, AuditLog.details, AuditLog.source_ip)
+    found = db.execute(cols.order_by(AuditLog.ts.desc(), AuditLog.id.desc())
                        .limit(CSV_MAX_ROWS)).all()
+    db.commit()  # libère le verrou avant de construire le CSV (colonnes seules, pas d'ORM)
     out = io.StringIO()
     writer = csv.writer(out, delimiter=";", lineterminator="\r\n")
     writer.writerow(CSV_COLUMNS)
-    for r in found:
+    for ts, actor, action, target, details, ip in found:
         writer.writerow([csv_cell(c) for c in (
-            to_local(r.ts).strftime("%Y-%m-%d %H:%M:%S"), r.actor_label, r.action,
-            r.target, r.details, r.source_ip)])
-    db.commit()  # libère le verrou avant la réponse
+            to_local(ts).strftime("%Y-%m-%d %H:%M:%S"), actor, action, target, details, ip)])
     name = f"journal-{to_local(utcnow()).strftime('%Y%m%d-%H%M%S')}.csv"
     return Response("\ufeff" + out.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})

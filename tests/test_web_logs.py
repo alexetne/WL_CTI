@@ -217,3 +217,14 @@ def test_account_html_never_exposes_session_hash_or_token(client, db, make_user)
     html = client.get("/account").text
     assert cur.id not in html and raw not in html
     assert session_handle(cur.id) in html
+
+
+def test_csv_built_after_lock_released(client, db, make_user, settings, monkeypatch):
+    import app.web.logs as web_logs
+    from tests.test_web_auth import _probe
+    aud = mk(make_user, role="Auditeur")
+    add_log(db, None, target="keep")
+    login(client, aud)
+    res = _probe(monkeypatch, settings, [(web_logs, "csv_cell")])
+    r = client.get("/logs.csv")
+    assert r.status_code == 200 and res and all(res)
