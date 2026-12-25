@@ -188,13 +188,51 @@ def test_pagination_100(client, db, make_user, make_team):
     assert client.get("/entries", params={"page": 2}).text.count('<tr id="entry-') == 5
 
 
-def test_detail_shows_history_and_actions(client, db, make_user, make_team):
+def history_html(client, entry_id):
+    t = client.get(f"/entries/{entry_id}").text
+    return t[t.index("<h2>Historique</h2>"):]
+
+
+def log(db, actor, value, action="entry.extended"):
+    db.add(AuditLog(actor_id=actor.id, actor_label=actor.email, action=action, target=value))
+    db.commit()
+
+
+def test_detail_history_own_events_only_for_contributor(client, db, make_user, make_team):
     u, team = contributor(make_user, make_team)
-    tok = login(client, u)
-    client.post("/entries", headers=hx(tok), data={"values": "10.10.1.1", "ttl": "7", "reason": "r"})
-    e = fresh(db, Entry)[0]
+    mate = mk(make_user, teams=[team], email="coequipier@example.com")
+    e = entry(db, make_user, "10.10.1.1", author=u, team_id=team.id)
+    log(db, u, e.value, "entry.added")
+    log(db, mate, e.value)
+    login(client, u)
+    h = history_html(client, e.id)
+    assert "<td>Ajoutée</td>" in h and u.email in h
+    assert mate.email not in h and "<td>Prolongée</td>" not in h
+    assert "Aucun historique visible" not in h
+
+
+def test_detail_history_team_scope_for_responsable(client, db, make_user, make_team):
+    team = make_team(scopes=["10.0.0.0/8"])
+    boss = mk(make_user, role="Responsable", teams=[team])
+    mate = mk(make_user, teams=[team], email="coequipier@example.com")
+    outsider = mk(make_user, teams=[make_team()], email="dehors@example.com")
+    e = entry(db, make_user, "10.10.1.1", author=mate, team_id=team.id)
+    log(db, mate, e.value, "entry.added")
+    log(db, outsider, e.value, "entry.duplicate")
+    login(client, boss)
+    h = history_html(client, e.id)
+    assert mate.email in h and "<td>Ajoutée</td>" in h
+    assert outsider.email not in h and "Doublon refusé" not in h
+
+
+def test_detail_shows_actions(client, db, make_user, make_team):
+    u, team = contributor(make_user, make_team)
+    e = entry(db, make_user, "10.10.1.1", author=u, team_id=team.id)
+    t = client.get(f"/entries/{e.id}").status_code  # sans session : redirection suivie vers /login
+    assert t == 200
+    login(client, u)
     t = client.get(f"/entries/{e.id}").text
-    assert "Historique" in t and "Ajoutée" in t and "Prolonger" in t
+    assert "Prolonger" in t and "Retirer" in t
     assert client.get("/entries/9999").status_code == 404
 
 
@@ -281,3 +319,62 @@ def test_post_requires_csrf(client, make_user, make_team):
     login(client, u)
     r = client.post("/entries", data={"values": "10.10.1.1", "reason": "x"})
     assert r.status_code == 403
+
+
+def count_queries(engine):
+    from sqlalchemy import event
+    box = {"n": 0}
+
+    def hit(*a, **k):
+        box["n"] += 1
+    event.listen(engine, "before_cursor_execute", hit)
+    return box, lambda: event.remove(engine, "before_cursor_execute", hit)
+
+
+def test_list_query_count_does_not_grow_with_rows(client, db, make_user, make_team):
+    from app import db as dbmod
+    team = make_team(scopes=["10.0.0.0/8"], can_permanent=True)
+    boss = mk(make_user, role="Responsable", teams=[team])
+    author = mk(make_user)
+
+    def fill(n, offset):
+        for i in range(n):
+            e = Entry(value=f"10.50.{offset}.{i}", ip_version=4, author_id=author.id,
+                      team_id=team.id, reason="r", kind="perm", created_at=utcnow(),
+                      next_review_at=utcnow() - timedelta(days=1))
+            db.add(e)
+        db.commit()
+
+    login(client, boss)
+    counts = []
+    for n, off in ((5, 1), (50, 2)):
+        fill(n, off)
+        box, stop = count_queries(dbmod.engine)
+        try:
+            r = client.get("/entries")
+        finally:
+            stop()
+        assert r.status_code == 200
+        counts.append(box["n"])
+    assert counts[1] <= counts[0] + 2 and counts[1] < 40, counts
+    assert client.get("/entries").text.count("Confirmer</button>") == 55
+
+
+def test_todo_for_correct_with_rights_snapshot(db, make_user, make_team):
+    from app.services.entries import todo_for
+    team = make_team(scopes=["10.0.0.0/8"])
+    boss = mk(make_user, role="Responsable", teams=[team])
+    plain = mk(make_user, teams=[team])
+    outsider = mk(make_user, role="Responsable", teams=[make_team()])
+    soon = entry(db, make_user, "10.1.1.1", author=plain, team_id=team.id)
+    soon.expires_at = utcnow() + timedelta(days=1)
+    perm = entry(db, make_user, "10.1.1.2", author=plain, team_id=team.id)
+    perm.kind, perm.expires_at, perm.next_review_at = "perm", None, utcnow() - timedelta(days=1)
+    db.commit()
+    mine = todo_for(db, boss)
+    assert [e.value for e in mine["expiring"]] == ["10.1.1.1"]  # manage_team
+    assert [e.value for e in mine["reviews"]] == ["10.1.1.2"] and mine["count"] == 2
+    p = todo_for(db, plain)  # auteur (manage_own) : ses deux entrées
+    assert [e.value for e in p["expiring"]] == ["10.1.1.1"]
+    assert [e.value for e in p["reviews"]] == ["10.1.1.2"]
+    assert todo_for(db, outsider)["count"] == 0

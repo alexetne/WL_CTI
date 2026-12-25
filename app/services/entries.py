@@ -304,11 +304,10 @@ def due_escalations(db: Session, settings: Settings | None = None) -> list[Entry
 def todo_for(db: Session, user: User, settings: Settings | None = None) -> dict:
     settings = settings or get_settings()
     now = utcnow()
+    rights = policy.rights_of(user)  # une fois : évite des requêtes par entrée
     mine = Entry.author_id == user.id
-    if policy.has(user, "entry.manage_team"):
-        team_ids = policy.team_ids_of(user)
-        if team_ids:
-            mine = mine | Entry.team_id.in_(team_ids)
+    if "entry.manage_team" in rights.perms and rights.team_ids:
+        mine = mine | Entry.team_id.in_(sorted(rights.team_ids))
     expiring = list(db.scalars(select(Entry).where(
         Entry.status == "active", Entry.kind == "temp",
         Entry.expires_at <= now + timedelta(days=settings.expiry_notice_days), mine
@@ -316,7 +315,7 @@ def todo_for(db: Session, user: User, settings: Settings | None = None) -> dict:
     due = db.scalars(select(Entry).where(
         Entry.status == "active", Entry.kind == "perm",
         Entry.next_review_at <= now).order_by(Entry.next_review_at)).all()
-    reviews = [e for e in due if policy.can_confirm_review(user, e)]
+    reviews = [e for e in due if policy.can_confirm_review(user, e, rights)]
     escalated = db.scalars(select(Entry).where(
         Entry.status == "active", Entry.escalated.is_(True)).order_by(Entry.id)).all()
     escalations = [e for e in escalated

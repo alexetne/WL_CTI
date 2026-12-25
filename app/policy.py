@@ -151,13 +151,26 @@ def check_add(user: User, net: Network, kind: str, ttl_days: int | None) -> Deci
     return Decision(True)
 
 
-def can_manage_entry(user: User, entry: Entry) -> bool:
-    if has(user, "entry.manage_all"):
+@dataclass
+class Rights:
+    """Permissions et équipes d'un utilisateur, calculées une fois (2 requêtes) pour une requête
+    web ; à passer en `rights=` aux décisions ci-dessous. Même résultat que sans."""
+    perms: set[str]
+    team_ids: set[int]
+
+
+def rights_of(user: User) -> Rights:
+    return Rights(permissions_of(user), set(team_ids_of(user)))
+
+
+def can_manage_entry(user: User, entry: Entry, rights: Rights | None = None) -> bool:
+    r = rights or rights_of(user)
+    if "entry.manage_all" in r.perms:
         return True
-    if (has(user, "entry.manage_team") and entry.team_id is not None
-            and entry.team_id in {t.id for t in _teams_of(user)}):
+    if ("entry.manage_team" in r.perms and entry.team_id is not None
+            and entry.team_id in r.team_ids):
         return True
-    return has(user, "entry.manage_own") and entry.author_id == user.id
+    return "entry.manage_own" in r.perms and entry.author_id == user.id
 
 
 def team_ids_of(user: User) -> list[int]:
@@ -172,11 +185,12 @@ def can_use_team(user: User, team_id: int) -> bool:
     return has(user, "entry.add") and team_id in team_ids_of(user)
 
 
-def can_confirm_review(user: User, entry: Entry) -> bool:
-    if can_manage_entry(user, entry):
+def can_confirm_review(user: User, entry: Entry, rights: Rights | None = None) -> bool:
+    r = rights or rights_of(user)
+    if can_manage_entry(user, entry, r):
         return True
-    return (has(user, "review.entries") and entry.team_id is not None
-            and entry.team_id in team_ids_of(user))
+    return ("review.entries" in r.perms and entry.team_id is not None
+            and entry.team_id in r.team_ids)
 
 
 def can_review_user(reviewer: User, target: User) -> bool:
@@ -204,14 +218,16 @@ def team_user_ids(user: User) -> set[int]:
     return ids
 
 
-def can_read_log(user: User, log: AuditLog, team_user_ids_: set[int] | None = None) -> bool:
-    if has(user, "log.read_all"):
+def can_read_log(user: User, log: AuditLog, team_user_ids_: set[int] | None = None,
+                 rights: Rights | None = None) -> bool:
+    perms = rights.perms if rights else permissions_of(user)
+    if "log.read_all" in perms:
         return True
-    if has(user, "log.read_team") and log.actor_id is not None:
+    if "log.read_team" in perms and log.actor_id is not None:
         ids = team_user_ids_ if team_user_ids_ is not None else team_user_ids(user)
         if log.actor_id in ids:
             return True
-    return has(user, "log.read_own") and log.actor_id == user.id
+    return "log.read_own" in perms and log.actor_id == user.id
 
 
 def _active_admins(db: DbSession) -> list[User]:

@@ -184,6 +184,7 @@ def page_context(db, user: User, settings: Settings, count: int | None = None) -
 def build_rows(db, user: User, entries: list[Entry], settings: Settings) -> list[dict]:
     """Dicts prêts pour _entry_row.html : auteur, équipe, dates locales et droits par ligne."""
     now = utcnow()
+    rights = policy.rights_of(user)
     authors = {e.author_id for e in entries}
     teams = {e.team_id for e in entries if e.team_id is not None}
     emails = dict(db.execute(select(User.id, User.email).where(User.id.in_(authors))).all()) if authors else {}
@@ -191,7 +192,7 @@ def build_rows(db, user: User, entries: list[Entry], settings: Settings) -> list
     rows = []
     for e in entries:
         active = e.status == "active"
-        manage = active and policy.can_manage_entry(user, e)
+        manage = active and policy.can_manage_entry(user, e, rights)
         temp, perm = e.kind == "temp", e.kind == "perm"
         review_due = active and perm and e.next_review_at is not None and e.next_review_at <= now
         days_left = None
@@ -207,7 +208,7 @@ def build_rows(db, user: User, entries: list[Entry], settings: Settings) -> list
             "review_due": review_due, "escalated": bool(e.escalated),
             "can_extend": manage and temp,
             "can_remove": manage,
-            "can_review": review_due and policy.can_confirm_review(user, e),
+            "can_review": review_due and policy.can_confirm_review(user, e, rights),
             "msg": "", "msg_kind": "",
         })
     return rows
@@ -351,10 +352,11 @@ def _history(db, user: User, entry: Entry) -> list[dict]:
     l'historique n'est montré qu'à ceux qui ont le droit de lire ces journaux."""
     rows = db.scalars(select(AuditLog).where(AuditLog.target == entry.value)
                       .order_by(AuditLog.ts.desc(), AuditLog.id.desc()).limit(200)).all()
-    ids = policy.team_user_ids(user) if policy.has(user, "log.read_team") else None
+    rights = policy.rights_of(user)
+    ids = policy.team_user_ids(user) if "log.read_team" in rights.perms else None
     out = []
     for r in rows:
-        if not policy.can_read_log(user, r, ids):
+        if not policy.can_read_log(user, r, ids, rights):
             continue
         try:
             details = json.loads(r.details) if r.details else {}
