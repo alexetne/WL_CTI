@@ -249,3 +249,15 @@ def user_reviewers(db: DbSession, user: User) -> list[User]:
 def is_last_active_admin(db: DbSession, user: User) -> bool:
     admins = _active_admins(db)
     return any(a.id == user.id for a in admins) and len(admins) == 1
+
+
+def has_active_admin(db: DbSession) -> bool:
+    return bool(_active_admins(db))
+
+
+def role_is_admin(db: DbSession, role_id: int) -> bool:
+    """Le rôle porte-t-il toutes les permissions du rôle Admin ?"""
+    admin_role = db.execute(select(Role).filter_by(name=ADMIN_ROLE)).scalar_one_or_none()
+    if admin_role is None:
+        return False
+    return _role_permissions(db, admin_role.id) <= _role_permissions(db, role_id)

@@ -129,6 +129,8 @@ def reconcile(db: Session, settings: Settings, *, force: bool = False,
               on_failure: Callable[[Session, Settings, str], None] | None = None,
               ) -> ExportResult:
     """Sérialisé dans le processus (verrou) et entre processus (flock hors du dossier pare-feu)."""
+    if db.in_transaction():
+        raise RuntimeError("reconcile() doit être appelé après commit")
     with _LOCK:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         with open(settings.data_dir / "export.lock", "a") as lf:

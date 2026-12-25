@@ -73,6 +73,7 @@ def test_guard_blocks_unknown_lines_on_empty_db(db, settings):
     assert _target(settings).read_text() == "1.2.3.4\n"
     st = get_state(db)
     assert st["file.blocked"] is True and st["file.blocked_extra"] == ["1.2.3.4"]
+    db.commit()  # la lecture de l'état ouvre une transaction
     reconcile(db, settings)
     assert _count(db, Actions.FILE_BLOCKED) == 1  # une seule fois par changement d'état
 
@@ -118,6 +119,7 @@ def test_write_failure_keeps_previous_and_records_error(db, settings, make_user)
     settings.wl_output_dir.chmod(0o500)
     try:
         r = reconcile(db, settings, on_failure=lambda d, s, e: calls.append(e))
+        db.commit()
         r2 = reconcile(db, settings, on_failure=lambda d, s, e: calls.append(e))
     finally:
         settings.wl_output_dir.chmod(0o700)
@@ -126,6 +128,7 @@ def test_write_failure_keeps_previous_and_records_error(db, settings, make_user)
     assert get_state(db)["file.last_error"]
     assert len(calls) == 2  # le mailer limite lui-même
     assert _count(db, Actions.FILE_WRITE_FAILED) == 1  # message identique : pas de doublon
+    db.commit()
     assert reconcile(db, settings).status == "written"
     assert get_state(db)["file.last_error"] == ""
 
@@ -285,3 +288,12 @@ def test_concurrent_reconcile_stays_consistent(db, settings, make_user):
     data = _target(settings).read_bytes()
     assert hashlib.sha256(data).hexdigest() == get_state(db)["file.last_hash"]
     assert len(data.splitlines()) == 15
+
+
+def test_reconcile_refuses_open_transaction(db, settings, make_user):
+    u = make_user()
+    db.add(Entry(value="10.9.9.9", ip_version=4, author_id=u.id, reason="t", kind="perm"))
+    db.flush()
+    with pytest.raises(RuntimeError, match="après commit"):
+        reconcile(db, settings)
+    db.rollback()
