@@ -315,6 +315,19 @@ def revoke_sessions(db: DbSession, actor: User, user: User, ip: str | None = Non
     return n
 
 
+@_tx
+def revoke_own_session(db: DbSession, user: User, session_id: str, ip: str | None = None) -> None:
+    """Révoque une session de `user`. LookupError si elle n'existe pas, est déjà révoquée ou
+    appartient à un autre (même réponse : on ne révèle pas l'existence)."""
+    sess = db.get(Session, session_id)
+    if sess is None or sess.user_id != user.id or sess.revoked:
+        raise LookupError("session introuvable")
+    sess.revoked = True
+    log_event(db, actor=user, action=Actions.USER_SESSION_REVOKED, target=user.email, ip=ip,
+              details={"before": {}, "after": {"revoked": 1}})
+    db.commit()
+
+
 # ------------------------------------------------------- équipes, périmètres
 
 @_tx

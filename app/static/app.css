@@ -99,3 +99,9 @@ dl.details { display:grid; grid-template-columns:max-content 1fr; gap:.3rem 1rem
 dl.details dt { color:var(--muted); }
 dl.details dd { margin:0; }
 .card + .card, .card + section { margin-top:1rem; }
+
+/* ---- journal, mon compte ---- */
+a.button { display:inline-block; padding:.45rem 1rem; border:1px solid var(--accent); border-radius:4px; color:var(--accent); text-decoration:none; font-weight:600; margin-bottom:.1rem; }
+form.inline { display:inline; margin:0; }
+table.logs td, table.logs th { font-size:.9rem; }
+table.logs td.reason { max-width:22rem; }

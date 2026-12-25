@@ -15,9 +15,11 @@ from app.config import Settings
 from app.db import SessionLocal, init_db
 from app.policy import seed_roles
 from app.services import users
+from app.web import account as account_web
 from app.web import auth as auth_web
 from app.web import entries as entries_web
 from app.web import inbox as inbox_web
+from app.web import logs as logs_web
 from app.web.deps import is_htmx, render
 
 logger = logging.getLogger("app.main")
@@ -101,6 +103,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth_web.router)
     app.include_router(entries_web.router)
     app.include_router(inbox_web.router)
+    app.include_router(logs_web.router)
+    app.include_router(account_web.router)
 
     @app.get("/healthz")
     def healthz():

@@ -35,6 +35,7 @@ class Actions:
     USER_REVIEWED = "user.reviewed"
     USER_REVIEW_DUE = "user.review_due"
     USER_SESSIONS_REVOKED = "user.sessions_revoked"
+    USER_SESSION_REVOKED = "user.session_revoked"  # l'utilisateur révoque une de ses sessions
     # équipes et rôles
     TEAM_CREATED = "team.created"
     TEAM_UPDATED = "team.updated"

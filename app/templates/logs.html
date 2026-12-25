@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Journal - WL CTI{% endblock %}
+{% block content %}
+<h1>Journal <span class="muted count">({{ total }})</span></h1>
+<form method="get" action="/logs" class="filters card" role="search">
+  <label for="from">Du
+    <input type="date" id="from" name="from" value="{{ filters["from"] }}">
+  </label>
+  <label for="to">Au
+    <input type="date" id="to" name="to" value="{{ filters["to"] }}">
+  </label>
+  <label for="actor">Acteur
+    <input type="search" id="actor" name="actor" value="{{ filters.actor }}">
+  </label>
+  <label for="action">Action
+    <input type="search" id="action" name="action" value="{{ filters.action }}" placeholder="ex. entry.added">
+  </label>
+  <label for="q" class="grow">Cible ou détails
+    <input type="search" id="q" name="q" value="{{ filters.q }}">
+  </label>
+  <button type="submit" class="primary">Filtrer</button>
+  {% if can_export and not error %}<a class="button" href="/logs.csv{% if qs %}?{{ qs }}{% endif %}">Exporter en CSV</a>{% endif %}
+</form>
+{% if error %}<div class="banner error" role="alert">{{ error }}</div>{% endif %}
+{% if can_export and total > csv_max %}<p class="muted">L'export CSV est limité aux {{ csv_max }} événements les plus récents.</p>{% endif %}
+{% if rows %}
+<div class="card flush">
+<table class="entries logs">
+  <thead><tr><th>Date</th><th>Acteur</th><th>Action</th><th>Cible</th><th>Détails</th><th>IP source</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr><td>{{ r.ts|dt }}</td><td>{{ r.actor }}</td><td><code>{{ r.action }}</code></td><td>{{ r.target }}</td><td class="reason"><code>{{ r.details }}</code></td><td>{{ r.ip }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% elif not error %}
+<p class="card">Aucun événement ne correspond.</p>
+{% endif %}
+{% if pages > 1 %}
+<nav class="pager" aria-label="Pagination">
+  {% if page > 1 %}<a href="/logs?{{ qs }}{% if qs %}&amp;{% endif %}page={{ page - 1 }}">Précédente</a>{% endif %}
+  <span>Page {{ page }} sur {{ pages }}</span>
+  {% if page < pages %}<a href="/logs?{{ qs }}{% if qs %}&amp;{% endif %}page={{ page + 1 }}">Suivante</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

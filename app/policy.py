@@ -2,7 +2,7 @@
 import ipaddress
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import false, or_, select, true
 from sqlalchemy.orm import Session as DbSession, object_session
 
 from app.models import (AuditLog, Entry, Role, RolePermission, Scope, Team,
@@ -228,6 +228,19 @@ def can_read_log(user: User, log: AuditLog, team_user_ids_: set[int] | None = No
         if log.actor_id in ids:
             return True
     return "log.read_own" in perms and log.actor_id == user.id
+
+
+def log_visibility(user: User, rights: Rights | None = None):
+    """Condition SQL équivalente à `can_read_log` (à appliquer à une requête sur AuditLog)."""
+    r = rights or rights_of(user)
+    if "log.read_all" in r.perms:
+        return true()
+    conds = []
+    if "log.read_team" in r.perms:
+        conds.append(AuditLog.actor_id.in_(team_user_ids(user)))  # NULL n'est jamais dans IN
+    if "log.read_own" in r.perms:
+        conds.append(AuditLog.actor_id == user.id)
+    return or_(*conds) if conds else false()
 
 
 def _active_admins(db: DbSession) -> list[User]:
