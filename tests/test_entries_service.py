@@ -342,7 +342,9 @@ def test_stale_reader_can_write_after_other_commit(db, setup, make_user):
     b = dbmod.SessionLocal()
     try:
         ua = a.get(type(user), user.id)
+        a.commit()
         ub = b.get(type(user), user.id)
+        b.commit()
         a.query(Entry).count()  # A lit (BEGIN IMMEDIATE : verrou d'écriture pris d'emblée)
         a.commit()  # session courte : A relâche avant que B n'écrive
         _add(b, ub, "10.10.1.1")  # B écrit et commit
