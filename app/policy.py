@@ -199,7 +199,7 @@ def _active_admins(db: DbSession) -> list[User]:
     if not required:
         return []
     return [u for u in db.scalars(select(User).where(User.state == "active").order_by(User.id))
-            if required <= _role_permissions(db, u.role_id)]
+            if _is_active(u) and required <= _role_permissions(db, u.role_id)]
 
 
 def _active_members_with(db: DbSession, team_ids: set[int], perm: str,
@@ -211,7 +211,7 @@ def _active_members_with(db: DbSession, team_ids: set[int], perm: str,
         .where(TeamMember.team_id.in_(team_ids), User.state == "active")
         .distinct().order_by(User.id))
     return [u for u in users
-            if u.id != exclude_id and perm in _role_permissions(db, u.role_id)]
+            if _is_active(u) and u.id != exclude_id and perm in _role_permissions(db, u.role_id)]
 
 
 def entry_responsibles(db: DbSession, entry: Entry) -> list[User]:

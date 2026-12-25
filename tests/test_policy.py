@@ -252,3 +252,15 @@ def test_expired_validity_is_inactive(db, make_user):
     assert policy.permissions_of(u) == set()
     ok = make_user("Admin", valid_until=utcnow() + timedelta(days=1))
     assert policy.has(ok, "user.manage")
+
+
+def test_expired_users_excluded_from_admin_and_responsible_lists(db, make_user, make_team):
+    past = utcnow() - timedelta(days=1)
+    a = make_user("Admin")
+    make_user("Admin", valid_until=past)
+    assert is_last_active_admin(db, a)
+    t = make_team()
+    make_user("Responsable", teams=[t], valid_until=past)
+    e = Entry(value="10.1.1.1", ip_version=4, author_id=a.id, team_id=t.id,
+              reason="x", kind="temp")
+    assert entry_responsibles(db, e) == [a]
