@@ -83,7 +83,8 @@ def _tx(fn):
     commiter le sien avant l'appel)."""
     @functools.wraps(fn)
     def wrapper(db, *args, **kwargs):
-        assert db.get_nested_transaction() is None, "service appelé dans un savepoint"
+        if db.get_nested_transaction() is not None:
+            raise RuntimeError("service appelé dans un savepoint")
         if db.new or db.dirty or db.deleted:
             raise RuntimeError("travail en attente avant appel de service")
         try:

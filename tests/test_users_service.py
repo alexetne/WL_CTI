@@ -541,3 +541,14 @@ def test_job_logs_only_last_admin_as_skip(db, settings, make_user, caplog):
         assert svc.suspend_inactive(db, settings) == 0
     assert "dernier administrateur" in caplog.text and a.state == "active"
     assert issubclass(svc.LastAdminError, ValueError)
+
+
+def test_team_ttl_none_to_number_cannot_raise_member_limit(db, admin, make_user, make_team):
+    svc.create_role(db, admin, "GestEquipes", ["entry.read", "team.manage"])
+    holder = make_user("GestEquipes", ttl_max_days=7)
+    own = make_team()
+    svc.add_member(db, admin, own, holder)
+    with pytest.raises(PermissionError):
+        svc.update_team(db, holder, own, ttl_max_days=3650)
+    svc.update_team(db, holder, own, ttl_max_days=3)  # ne dépasse pas la limite actuelle (7)
+    assert own.ttl_max_days == 3

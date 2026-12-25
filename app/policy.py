@@ -322,13 +322,22 @@ def can_update_team(actor: User, team: Team, changes: dict) -> bool:
         return False
     if holds_all_permissions(actor) or team.id not in team_ids_of(actor):
         return True
-    if "can_permanent" in changes and changes["can_permanent"] and not team.can_permanent:
-        return False
-    if "ttl_max_days" in changes:
-        old, new = team.ttl_max_days, changes["ttl_max_days"]
-        if old is not None and (new is None or new > old):
-            return False
-    return True
+    teams = _teams_of(actor)
+
+    def effective(override: dict) -> tuple[float, bool]:
+        ttls, perm = [actor.ttl_max_days], bool(actor.can_permanent)
+        for t in teams:
+            v = {"ttl_max_days": t.ttl_max_days, "can_permanent": t.can_permanent}
+            if t.id == team.id:
+                v.update({k: c for k, c in override.items() if k in v})
+            ttls.append(v["ttl_max_days"])
+            perm = perm or bool(v["can_permanent"])
+        known = [x for x in ttls if x is not None]
+        return (max(known) if known else float("inf")), perm
+
+    before_ttl, before_perm = effective({})
+    after_ttl, after_perm = effective(changes)
+    return not (after_ttl > before_ttl or (after_perm and not before_perm))
 
 
 def is_last_admin_account(db: DbSession, user: User) -> bool:
