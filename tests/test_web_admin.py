@@ -395,3 +395,22 @@ def test_admin_os_permission_error_is_not_a_403(client, db, make_user, monkeypat
     monkeypatch.setattr(svc, "unlock", eacces)
     r = client.post(f"/admin/users/{target.id}/unlock", data={"csrf_token": tok})
     assert r.status_code == 200 and "Erreur système" in r.text and "/srv/secret" not in r.text
+
+
+def test_admin_create_and_reset_hash_outside_transaction(client, db, make_user, settings,
+                                                        monkeypatch):
+    import app.security as sec
+    from tests.test_web_auth import _probe
+    tok = login(client, admin(make_user))
+    lecteur = db.query(Role.id).filter_by(name="Lecteur").scalar()
+    db.commit()
+    res = _probe(monkeypatch, settings, [(sec, "hash_password")])
+    r = client.post("/admin/users", data={"csrf_token": tok, "email": "argon@example.com",
+                                          "name": "A", "role_id": str(lecteur)})
+    assert r.status_code == 200 and "argon@example.com" in r.text
+    target = fresh(db, User, email="argon@example.com")[0]
+    r = client.post(f"/admin/users/{target.id}/reset-password", data={"csrf_token": tok})
+    assert r.status_code == 200
+    assert res == [True, True]
+    mails = fresh(db, MailOutbox, to_addr="argon@example.com")
+    assert len(mails) == 1

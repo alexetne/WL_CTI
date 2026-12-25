@@ -18,11 +18,11 @@ from datetime import date, timedelta
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from sqlalchemy import select
 
-from app import mailer, policy
+from app import policy
 from app.config import Settings, get_settings
 from app.db import get_db
 from app.models import Role, RolePermission, Scope, Session, Team, TeamMember, User
-from app.security import session_handle
+from app.security import session_handle, temp_password_with_hash
 from app.services import users as svc
 from app.timeutil import end_of_day_local, to_local, utcnow
 from app.web.deps import client_ip, is_htmx, render, require, require_any
@@ -204,13 +204,11 @@ def users_create(request: Request, email: str = Form(""), name: str = Form(""),
         message = str(exc)
     else:
         ip = client_ip(request, settings)
+        temp = temp_password_with_hash()  # argon2 hors transaction
         result, message = _call(db, user, lambda: svc.create_user(
-            db, user, email=email, name=name, ip=ip, settings=settings, **fields))
+            db, user, email=email, name=name, ip=ip, settings=settings, temp=temp, **fields))
     if result is not None:
-        new, temp = result
-        # le mot de passe temporaire n'est jamais mis dans le mail
-        mailer.queue(db, [new.email], "account_created", name=new.name, email=new.email)
-        db.commit()
+        new, temp = result  # mail « compte créé » mis en file par le service (sans mot de passe)
         created = {"id": new.id, "email": new.email, "temp_password": temp}
         form = {}
     return _page(request, db, user, settings, "admin_users.html",
@@ -359,10 +357,11 @@ def user_unlock(request: Request, user_id: int, user: User = Depends(require("us
 def user_reset_password(request: Request, user_id: int,
                         user: User = Depends(require("user.manage")), db=Depends(get_db),
                         settings: Settings = Depends(get_settings)):
+    pair = temp_password_with_hash()  # argon2 avant toute transaction
     target = _get(db, User, user_id)
     ip = client_ip(request, settings)
     temp, message = _call(db, user, lambda: svc.admin_reset_password(
-        db, user, target, ip=ip, settings=settings))
+        db, user, target, ip=ip, settings=settings, temp=pair))
     return _user_page(request, db, user, target, settings, message,
                       "" if message else "Mot de passe réinitialisé, sessions révoquées.",
                       temp_password=temp if not message else None)

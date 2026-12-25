@@ -375,6 +375,13 @@ def can_administer_user(actor: User, target: User) -> bool:
     return _role_permissions(_db(target), target.role_id) <= permissions_of(actor)
 
 
+def can_manage_user_grants(actor: User, target: User) -> bool:
+    """Équipes et périmètres personnels d'un compte (team.manage, vérifié par le service) :
+    jamais sur un compte plus privilégié que soi. L'auto-attribution relève de
+    `can_grant_to_self` ; se retirer soi-même un droit reste permis."""
+    return _role_permissions(_db(target), target.role_id) <= permissions_of(actor)
+
+
 def can_reactivate_user(actor: User, target: User) -> bool:
     """Un compte « désactivé » (définitif) n'est réactivable que par un admin."""
     if not can_administer_user(actor, target):

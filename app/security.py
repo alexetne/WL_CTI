@@ -101,6 +101,12 @@ def generate_temp_password() -> str:
             return pw
 
 
+def temp_password_with_hash() -> tuple[str, str]:
+    """(mot de passe temporaire, son hash argon2), à calculer hors de toute transaction."""
+    pw = generate_temp_password()
+    return pw, hash_password(pw)
+
+
 def _sha256(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
 

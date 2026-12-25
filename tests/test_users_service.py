@@ -301,7 +301,8 @@ def test_bootstrap_idempotent(db, settings, make_user, caplog):
     with caplog.at_level(logging.WARNING, logger="app.users"):
         admin = svc.bootstrap_admin(db, settings)
     assert "politique" in caplog.text and "faible" not in caplog.text
-    assert admin.email == "root@example.com" and admin.must_change_password is False
+    # mot de passe hors politique : changement imposé dès la première connexion
+    assert admin.email == "root@example.com" and admin.must_change_password is True
     assert admin.role_id == _role(db, "Admin").id
     assert security.verify_password(admin.password_hash, "faible")
     _last(db, Actions.USER_CREATED)
@@ -571,3 +572,77 @@ def test_create_user_with_teams_requires_team_manage(db, make_user, make_team):
     assert db.query(User).filter_by(email="t@example.com").first() is None
     assert db.query(TeamMember).filter_by(team_id=team.id).first() is None
     db.commit()
+
+
+# ---------------------------------------------------------------- revue finale
+
+def test_bootstrap_strong_password_no_forced_change(db, settings):
+    settings.bootstrap_admin_email = "root@example.com"
+    settings.bootstrap_admin_password = "UnMotDePasseSolide123"
+    admin = svc.bootstrap_admin(db, settings)
+    assert admin.must_change_password is False
+
+
+def test_create_user_queues_account_mail_in_same_transaction(db, settings, admin):
+    from app.models import MailOutbox
+    role = _role(db, "Lecteur")
+    pair = security.temp_password_with_hash()
+    u, temp = svc.create_user(db, admin, email="new@example.com", name="Nouvel",
+                              role_id=role.id, temp=pair)
+    assert temp == pair[0] and u.password_hash == pair[1]
+    mails = db.query(MailOutbox).filter_by(to_addr="new@example.com").all()
+    assert len(mails) == 1 and temp not in mails[0].body
+    # création refusée : ni compte ni mail
+    with pytest.raises(ValueError):
+        svc.create_user(db, admin, email="new@example.com", name="x", role_id=role.id)
+    assert db.query(MailOutbox).filter_by(to_addr="new@example.com").count() == 1
+
+
+def test_admin_reset_password_accepts_precomputed_hash(db, admin, make_user):
+    u = make_user()
+    pair = security.temp_password_with_hash()
+    assert svc.admin_reset_password(db, admin, u, temp=pair) == pair[0]
+    assert u.password_hash == pair[1] and u.must_change_password is True
+
+
+@pytest.fixture
+def team_manager(db, admin, make_user):
+    svc.create_role(db, admin, "GestEquipes", ["entry.read", "team.manage"])
+    return make_user("GestEquipes")
+
+
+def test_team_manage_cannot_touch_grants_of_more_privileged(db, admin, team_manager,
+                                                            make_user, make_team):
+    team = make_team()
+    boss = make_user("Admin", teams=[team])
+    s = svc.add_scope(db, admin, cidr="10.9.0.0/16", user_id=boss.id)
+    with pytest.raises(policy.AccessDenied):
+        svc.remove_member(db, team_manager, team, boss)
+    with pytest.raises(policy.AccessDenied):
+        svc.add_member(db, team_manager, make_team(), boss)
+    with pytest.raises(policy.AccessDenied):
+        svc.add_scope(db, team_manager, cidr="10.8.0.0/16", user_id=boss.id)
+    with pytest.raises(policy.AccessDenied):
+        svc.remove_scope(db, team_manager, s)
+    assert policy.team_ids_of(boss) == [team.id]
+    assert db.query(Scope).filter_by(user_id=boss.id).count() == 1
+    # compte moins privilégié : permis
+    reader = make_user("Lecteur")
+    svc.add_member(db, team_manager, team, reader)
+    rs = svc.add_scope(db, team_manager, cidr="10.7.0.0/16", user_id=reader.id)
+    svc.remove_scope(db, team_manager, rs)
+    svc.remove_member(db, team_manager, team, reader)
+    # équipe : non concerné ; un admin garde l'auto-attribution
+    svc.add_scope(db, team_manager, cidr="10.6.0.0/16", team_id=team.id)
+    svc.add_member(db, admin, make_team(), admin)
+    svc.add_scope(db, admin, cidr="10.5.0.0/16", user_id=admin.id)
+
+
+def test_bootstrap_hashes_outside_transaction(db, settings, monkeypatch):
+    from tests.test_web_auth import _probe
+    res = _probe(monkeypatch, settings, [(security, "hash_password")])
+    settings.bootstrap_admin_email = "root@example.com"
+    settings.bootstrap_admin_password = "UnMotDePasseSolide123"
+    db.query(User).count()  # transaction de lecture ouverte par l'appelant
+    assert svc.bootstrap_admin(db, settings) is not None
+    assert res == [True]

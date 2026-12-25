@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
-from app import netutil, policy, security
+from app import mailer, netutil, policy, security
 from app.audit import Actions, log_event
 from app.config import Settings, get_settings
 from app.models import (Role, RolePermission, Scope, Session, Team, TeamMember,
@@ -106,6 +106,13 @@ def _can_admin(actor: User, user: User, what: str) -> None:
         raise policy.AccessDenied(f"Vous n'avez pas le droit de {what} ce compte.")
 
 
+def _can_grant(actor: User, user: User) -> None:
+    """Équipes et périmètres personnels : pas sur un compte plus privilégié que soi."""
+    if not policy.can_manage_user_grants(actor, user):
+        raise policy.AccessDenied("Vous ne pouvez pas modifier les équipes ou les périmètres "
+                                  "d'un compte plus privilégié que le vôtre.")
+
+
 def _apply_fields(db: DbSession, actor: User, obj, fields: dict, allowed: tuple,
                   action: str, target: str, ip: str | None) -> None:
     unknown = set(fields) - set(allowed)
@@ -127,7 +134,11 @@ def _apply_fields(db: DbSession, actor: User, obj, fields: dict, allowed: tuple,
 def create_user(db: DbSession, actor: User, *, email: str, name: str, role_id: int,
                 team_ids=(), valid_until: datetime | None = None,
                 ttl_max_days: int | None = None, can_permanent: bool | None = None,
-                ip: str | None = None, settings: Settings | None = None) -> tuple[User, str]:
+                ip: str | None = None, settings: Settings | None = None,
+                temp: tuple[str, str] | None = None) -> tuple[User, str]:
+    """`temp` : (mot de passe temporaire, hash) calculés par l'appelant hors transaction
+    (`security.temp_password_with_hash`) ; à défaut, calculés ici. Le mail « compte créé »
+    (sans mot de passe) est mis en file dans la même transaction."""
     settings = settings or get_settings()
     _require(actor, "user.manage", "créer des comptes")
     if not policy.can_assign_role(actor, role_id):
@@ -143,7 +154,6 @@ def create_user(db: DbSession, actor: User, *, email: str, name: str, role_id: i
     role = db.get(Role, role_id)
     if role is None:
         raise ValueError("Rôle inconnu.")
-    team_ids = list(dict.fromkeys(team_ids))
     teams = [db.get(Team, t) for t in team_ids]
     if any(t is None for t in teams):
         raise ValueError("Équipe inconnue.")
@@ -159,8 +169,10 @@ def create_user(db: DbSession, actor: User, *, email: str, name: str, role_id: i
         raise ValueError(f"Un compte existe déjà pour {email}.") from None
     for t in teams:
         db.add(TeamMember(team_id=t.id, user_id=user.id))
-    temp = security.generate_temp_password()
-    security.set_password(db, user, temp, must_change=True, settings=settings)
+    temp, temp_hash = temp or (security.generate_temp_password(), None)
+    security.set_password(db, user, temp, must_change=True, settings=settings, new_hash=temp_hash)
+    # le mot de passe temporaire n'est jamais mis dans le mail
+    mailer.queue(db, [user.email], "account_created", name=user.name, email=user.email)
     log_event(db, actor=actor, action=Actions.USER_CREATED, target=email, ip=ip, details={
         "before": {},
         "after": {"name": user.name, "role": role.name, "teams": [t.name for t in teams],
@@ -298,11 +310,14 @@ def unlock(db: DbSession, actor: User, user: User, ip: str | None = None) -> Use
 
 @_tx
 def admin_reset_password(db: DbSession, actor: User, user: User, ip: str | None = None,
-                         settings: Settings | None = None) -> str:
-    """Mot de passe temporaire, à afficher une seule fois ; sessions révoquées."""
+                         settings: Settings | None = None,
+                         temp: tuple[str, str] | None = None) -> str:
+    """Mot de passe temporaire, à afficher une seule fois ; sessions révoquées.
+
+    `temp` : (mot de passe, hash) calculés hors transaction par l'appelant ; sinon ici."""
     _can_admin(actor, user, "réinitialiser le mot de passe de")
-    temp = security.generate_temp_password()
-    security.set_password(db, user, temp, must_change=True, settings=settings)
+    temp, temp_hash = temp or (security.generate_temp_password(), None)
+    security.set_password(db, user, temp, must_change=True, settings=settings, new_hash=temp_hash)
     log_event(db, actor=actor, action=Actions.AUTH_PASSWORD_RESET_BY_ADMIN, target=user.email,
               ip=ip, details={"before": {}, "after": {"must_change_password": True}})
     db.commit()
@@ -384,6 +399,7 @@ def add_member(db: DbSession, actor: User, team: Team, user: User,
     _require(actor, "team.manage", "gérer les équipes")
     if not policy.can_grant_to_self(actor, user_id=user.id):
         raise policy.AccessDenied("Vous ne pouvez pas vous ajouter vous-même à une équipe.")
+    _can_grant(actor, user)
     if db.get(TeamMember, (team.id, user.id)) is not None:
         raise ValueError(f"{user.email} est déjà membre de {team.name}.")
     db.add(TeamMember(team_id=team.id, user_id=user.id))
@@ -396,6 +412,7 @@ def add_member(db: DbSession, actor: User, team: Team, user: User,
 def remove_member(db: DbSession, actor: User, team: Team, user: User,
                   ip: str | None = None) -> None:
     _require(actor, "team.manage", "gérer les équipes")
+    _can_grant(actor, user)
     member = db.get(TeamMember, (team.id, user.id))
     if member is None:
         raise ValueError(f"{user.email} n'est pas membre de {team.name}.")
@@ -416,6 +433,8 @@ def add_scope(db: DbSession, actor: User, *, cidr: str, team_id: int | None = No
     owner = db.get(Team, team_id) if team_id is not None else db.get(User, user_id)
     if owner is None:
         raise ValueError("Propriétaire du périmètre inconnu.")
+    if user_id is not None:
+        _can_grant(actor, owner)
     try:
         value, _net, changed = netutil.normalize(cidr)
     except ValueError:
@@ -441,7 +460,9 @@ def remove_scope(db: DbSession, actor: User, scope: Scope, ip: str | None = None
     if scope.team_id is not None:
         label = f"équipe {db.get(Team, scope.team_id).name}"
     else:
-        label = f"utilisateur {db.get(User, scope.user_id).email}"
+        owner = db.get(User, scope.user_id)
+        _can_grant(actor, owner)
+        label = f"utilisateur {owner.email}"
     cidr = scope.cidr
     db.delete(scope)
     log_event(db, actor=actor, action=Actions.SCOPE_REMOVED, target=cidr, ip=ip,
@@ -619,12 +640,16 @@ def bootstrap_admin(db: DbSession, settings: Settings | None = None) -> User | N
     password = settings.bootstrap_admin_password
     if not email or not password:
         return None
+    if db.in_transaction():
+        db.commit()  # lectures seules de l'appelant (_tx refuse tout travail en attente)
+    new_hash = security.hash_password(password)  # argon2 avant la transaction
     policy.seed_roles(db)
     if policy.has_active_admin(db):
         db.commit()
         return None
     admin_role = db.execute(select(Role).filter_by(name=policy.ADMIN_ROLE)).scalar_one()
-    if security.check_password_policy(db, None, password, settings):
+    weak = bool(security.check_password_policy(db, None, password, settings))
+    if weak:
         logger.warning("le mot de passe de l'admin initial ne respecte pas la politique : "
                        "à changer dès la première connexion")
     now = utcnow()
@@ -634,7 +659,9 @@ def bootstrap_admin(db: DbSession, settings: Settings | None = None) -> User | N
                     next_review_at=_next_review(settings))
         db.add(user)
         db.flush()
-        security.set_password(db, user, password, must_change=False, settings=settings)
+        # mot de passe hors politique : changement imposé à la première connexion
+        security.set_password(db, user, password, must_change=weak, settings=settings,
+                              new_hash=new_hash)
         log_event(db, actor=None, action=Actions.USER_CREATED, target=email,
                   details={"before": {}, "after": {"role": admin_role.name, "bootstrap": True}})
     else:
@@ -652,7 +679,8 @@ def bootstrap_admin(db: DbSession, settings: Settings | None = None) -> User | N
         if not was_active:
             user.reactivated_at = now
         user.next_review_at = _next_review(settings)
-        security.set_password(db, user, password, must_change=True, settings=settings)
+        security.set_password(db, user, password, must_change=True, settings=settings,
+                              new_hash=new_hash)
         log_event(db, actor=None,
                   action=Actions.USER_ROLE_CHANGED if was_active else Actions.USER_REACTIVATED,
                   target=email,
