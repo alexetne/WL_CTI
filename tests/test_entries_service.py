@@ -3,7 +3,8 @@ from datetime import date, datetime, timedelta
 import pytest
 
 from app.audit import Actions
-from app.models import AuditLog, Entry
+from app.models import AuditLog, Entry, Role, RolePermission
+from app.timeutil import to_local
 from app.services import entries as svc
 from app.timeutil import to_local, utcnow
 
@@ -88,7 +89,7 @@ def test_custom_date_is_end_of_day_paris(db, setup, monkeypatch):
     _add(db, user, "10.10.1.1", until=date(2027, 3, 28), ttl_days=None)
     e = _active(db, "10.10.1.1")
     assert e.expires_at == datetime(2027, 3, 28, 21, 59, 59)
-    assert e.ttl_days == 28
+    assert e.ttl_days == 27  # jours calendaires
 
 
 def test_until_in_past_denied(db, setup):
@@ -230,3 +231,106 @@ def test_todo_for(db, settings, setup, make_user, make_team):
     assert len(todo["escalations"]) == 1 and todo["count"] == 3
     stranger = make_user(role="Contributeur", teams=[make_team()])
     assert svc.todo_for(db, stranger)["count"] == 0
+
+
+def test_failed_audit_rolls_back_first_entry(db, setup, monkeypatch):
+    _, user = setup
+    real = svc.log_event
+
+    def boom(db_, **kw):
+        if kw["action"] == Actions.ENTRY_INVALID:
+            raise RuntimeError("audit KO")
+        return real(db_, **kw)
+
+    monkeypatch.setattr(svc, "log_event", boom)
+    with pytest.raises(RuntimeError):
+        _add(db, user, "10.10.3.3\nnope")
+    db.rollback()
+    assert db.query(Entry).count() == 0 and db.query(AuditLog).count() == 0
+
+
+def test_rolled_back_savepoint_keeps_other_lines(db, setup, make_user, monkeypatch):
+    team, user = setup
+    other = make_user(role="Contributeur", teams=[team], email="o@example.com")
+    _add(db, other, "10.10.1.2")
+    monkeypatch.setattr(svc, "_active_values", lambda db: [])
+    res = _add(db, user, "10.10.1.1\n10.10.1.2\n10.10.1.3")
+    assert [r.status for r in res] == ["added", "duplicate", "added"]
+    assert {e.value for e in db.query(Entry).filter_by(status="active")} == {
+        "10.10.1.1", "10.10.1.2", "10.10.1.3"}
+
+
+def test_non_unique_integrity_error_is_not_hidden(db, setup, monkeypatch):
+    _, user = setup
+    real = svc.Entry
+
+    class Proxy:
+        def __call__(self, **kw):
+            return real(**{**kw, "author_id": 99999})
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    monkeypatch.setattr(svc, "Entry", Proxy())
+    monkeypatch.setattr(svc, "_active_entry", lambda db, v: None)
+    from sqlalchemy.exc import IntegrityError
+    with pytest.raises(IntegrityError):
+        _add(db, user, "10.10.1.1")
+
+
+def test_in_batch_duplicate_message(db, setup):
+    _, user = setup
+    res = _add(db, user, "10.10.1.1\n10.10.1.1")
+    assert [r.status for r in res] == ["added", "duplicate"]
+    assert "saisie" in res[1].message
+    row = db.query(AuditLog).filter_by(action=Actions.ENTRY_DUPLICATE).one()
+    assert '"in_batch": true' in row.details
+
+
+def test_until_thirty_days_with_max_thirty_accepted(db, make_user, make_team):
+    t = make_team(scopes=["10.10.0.0/16"], ttl_max_days=30)
+    u = make_user(role="Contributeur", teams=[t])
+    until = to_local(utcnow()).date() + timedelta(days=30)
+    res = _add(db, u, "10.10.1.1", until=until, ttl_days=None)
+    assert res[0].status == "added"
+    assert _active(db, "10.10.1.1").ttl_days == 30
+
+
+def test_can_use_team_requires_add_permission(db, make_user, make_team):
+    t = make_team(scopes=["10.10.0.0/16"])
+    reader = make_user(role="Lecteur", teams=[t])
+    assert svc.policy.can_use_team(reader, t.id) is False
+
+
+def test_extend_zero_ttl_denied(db, setup):
+    _, user = setup
+    _add(db, user, "10.10.1.1")
+    with pytest.raises(PermissionError):
+        svc.extend(db, user, _active(db, "10.10.1.1"), ttl_days=0, ip=None)
+
+
+def test_confirm_review_with_review_entries_only(db, setup, make_user, make_team):
+    team, user = setup
+    _add(db, user, "10.10.1.1", kind="perm", ttl_days=None)
+    e = _active(db, "10.10.1.1")
+    role = Role(name="Relecteur")
+    db.add(role)
+    db.flush()
+    db.add(RolePermission(role_id=role.id, permission="review.entries"))
+    db.commit()
+    rev = make_user(role="Relecteur", teams=[team])
+    svc.confirm_review(db, rev, e, ip=None)
+    stranger = make_user(role="Relecteur", teams=[make_team()])
+    with pytest.raises(PermissionError):
+        svc.confirm_review(db, stranger, e, ip=None)
+
+
+def test_todo_manage_all_does_not_list_everything(db, setup, make_user, make_team):
+    team, user = setup
+    _add(db, user, "10.10.1.1", ttl_days=1)
+    admin = make_user(role="Admin")
+    assert svc.todo_for(db, admin)["expiring"] == []
+    mate = make_user(role="Responsable", teams=[team])
+    assert len(svc.todo_for(db, mate)["expiring"]) == 1
+    plain = make_user(role="Contributeur", teams=[team])
+    assert svc.todo_for(db, plain)["expiring"] == []

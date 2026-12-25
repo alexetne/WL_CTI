@@ -20,11 +20,18 @@ def init_db(url: str) -> None:
 
     @event.listens_for(engine, "connect")
     def _pragmas(dbapi_conn, _):
+        # recette SQLAlchemy pour pysqlite : sans cela, pysqlite n'émet BEGIN qu'au
+        # premier DML et le premier SAVEPOINT devient la transaction externe.
+        dbapi_conn.isolation_level = None
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA journal_mode=WAL")
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA busy_timeout=5000")
         cur.close()
+
+    @event.listens_for(engine, "begin")
+    def _begin(conn):
+        conn.exec_driver_sql("BEGIN")
 
     from app import models  # noqa: F401  (enregistre les tables)
     Base.metadata.create_all(engine)

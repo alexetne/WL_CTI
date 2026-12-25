@@ -1,6 +1,6 @@
 """Service des entrées : ajout, TTL, revue, retrait, expiration, à traiter."""
 import ipaddress
-import math
+import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Literal
@@ -17,7 +17,7 @@ from app.netutil import Warn
 from app.timeutil import end_of_day_local, to_local, utcnow
 
 Status = Literal["added", "duplicate", "invalid", "denied"]
-_DAY = timedelta(days=1)
+logger = logging.getLogger("app.entries")
 
 
 @dataclass
@@ -61,7 +61,7 @@ def _global_denial(db: Session, user: User, kind: str, team_id: int | None,
         expires_at = end_of_day_local(until)
         if expires_at <= now:
             return "La date choisie est déjà passée.", None, None, None
-        ttl_days = max(1, math.ceil((expires_at - now) / _DAY))
+        ttl_days = max(1, (until - to_local(now).date()).days)
     if team_id is None:
         teams = policy.team_ids_of(user)
         if not teams:
@@ -96,8 +96,12 @@ def _plan(db: Session, user: User, text: str, *, kind: str, ttl_days: int | None
             plans.append(_Plan(LineResult(p.raw, p.value, "denied", [], reason)))
         elif p.status == "duplicate":
             existing = _active_entry(db, p.value)
-            plans.append(_Plan(LineResult(p.raw, p.value, "duplicate", [],
-                                          _duplicate_message(db, existing), existing)))
+            if existing is None:
+                plans.append(_Plan(LineResult(p.raw, p.value, "duplicate", [],
+                                              "Doublon dans la saisie.")))
+            else:
+                plans.append(_Plan(LineResult(p.raw, p.value, "duplicate", [],
+                                              _duplicate_message(db, existing), existing)))
         else:
             plans.append(_Plan(LineResult(p.raw, p.value, "added", p.warnings,
                                           "Ajouté." if not p.warnings else
@@ -147,6 +151,8 @@ def add_entries(db: Session, user: User, text: str, *, kind: str, ttl_days: int 
                     db.flush()
             except IntegrityError:
                 existing = _active_entry(db, r.value)
+                if existing is None:
+                    raise  # pas une collision d'unicité : ne rien masquer
                 r.status, r.existing, r.warnings = "duplicate", existing, []
                 r.message = _duplicate_message(db, existing)
             else:
@@ -159,9 +165,12 @@ def add_entries(db: Session, user: User, text: str, *, kind: str, ttl_days: int 
                 continue
         if r.status == "duplicate":
             author = db.get(User, r.existing.author_id) if r.existing else None
+            details = {"existing_id": r.existing.id if r.existing else None,
+                       "existing_author": author.email if author else None}
+            if r.existing is None:
+                details["in_batch"] = True
             log_event(db, actor=user, action=Actions.ENTRY_DUPLICATE, target=r.value, ip=ip,
-                      details={"existing_id": r.existing.id if r.existing else None,
-                               "existing_author": author.email if author else None})
+                      details=details)
         elif r.status == "invalid":
             log_event(db, actor=user, action=Actions.ENTRY_INVALID, target=r.raw, ip=ip,
                       details={"raw": r.raw})
@@ -183,7 +192,7 @@ def extend(db: Session, user: User, entry: Entry, *, ttl_days: int | None = None
         raise ValueError("L'entrée n'est plus active.")
     if not policy.can_manage_entry(user, entry):
         raise PermissionError("Vous n'avez pas le droit de gérer cette entrée.")
-    ttl = ttl_days or entry.ttl_days
+    ttl = entry.ttl_days if ttl_days is None else ttl_days
     decision = policy.check_add(user, ipaddress.ip_network(entry.value, strict=False), "temp", ttl)
     if not decision.allowed:
         raise PermissionError(decision.reason)
@@ -259,7 +268,7 @@ def expire_due(db: Session, settings: Settings | None = None) -> int:
                           details={"id": entry.id})
             count += 1
         except Exception:
-            continue
+            logger.exception("expiration impossible pour l'entrée %s", entry.id)
     if count:
         db.commit()
         exporter.reconcile(db, settings)
@@ -295,11 +304,15 @@ def due_escalations(db: Session, settings: Settings | None = None) -> list[Entry
 def todo_for(db: Session, user: User, settings: Settings | None = None) -> dict:
     settings = settings or get_settings()
     now = utcnow()
-    soon = db.scalars(select(Entry).where(
+    mine = Entry.author_id == user.id
+    if policy.has(user, "entry.manage_team"):
+        team_ids = policy.team_ids_of(user)
+        if team_ids:
+            mine = mine | Entry.team_id.in_(team_ids)
+    expiring = list(db.scalars(select(Entry).where(
         Entry.status == "active", Entry.kind == "temp",
-        Entry.expires_at <= now + timedelta(days=settings.expiry_notice_days)
-    ).order_by(Entry.expires_at)).all()
-    expiring = [e for e in soon if e.author_id == user.id or policy.can_manage_entry(user, e)]
+        Entry.expires_at <= now + timedelta(days=settings.expiry_notice_days), mine
+    ).order_by(Entry.expires_at)))
     due = db.scalars(select(Entry).where(
         Entry.status == "active", Entry.kind == "perm",
         Entry.next_review_at <= now).order_by(Entry.next_review_at)).all()

@@ -164,7 +164,9 @@ def team_ids_of(user: User) -> list[int]:
 
 def can_use_team(user: User, team_id: int) -> bool:
     """Peut-il rattacher une entrée à cette équipe ?"""
-    return has(user, "entry.manage_all") or team_id in team_ids_of(user)
+    if has(user, "entry.manage_all"):
+        return True
+    return has(user, "entry.add") and team_id in team_ids_of(user)
 
 
 def can_confirm_review(user: User, entry: Entry) -> bool:
