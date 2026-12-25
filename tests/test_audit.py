@@ -36,3 +36,31 @@ def test_system_actor_label(db):
     row = log_event(db, actor=None, action=Actions.SYSTEM_STARTED)
     db.commit()
     assert row.actor_label == "système" and row.actor_id is None
+
+
+def test_savepoint_rollback_keeps_earlier_lines(db, settings):
+    log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="before")
+    sp = db.begin_nested()
+    log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="in")
+    sp.rollback()
+    db.commit()
+    assert [r.target for r in db.query(AuditLog).all()] == ["before"]
+    assert [l["target"] for l in _lines(settings)] == ["before"]
+
+
+def test_close_without_commit_clears_pending(db, settings):
+    log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="x")
+    db.close()
+    db.commit()
+    assert _lines(settings) == []
+    assert "audit_pending" not in db.info
+
+
+def test_unwritable_log_dir_does_not_raise(db, settings, caplog):
+    settings.log_dir.rmdir() if not any(settings.log_dir.iterdir()) else None
+    settings.log_dir.write_text("pas un dossier")  # mkdir/open lèvent OSError
+    log_event(db, actor=None, action=Actions.SYSTEM_STARTED)
+    with caplog.at_level("ERROR", logger="app.audit"):
+        db.commit()
+    assert db.query(AuditLog).count() == 1
+    assert any(r.name == "app.audit" for r in caplog.records)

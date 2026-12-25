@@ -1,7 +1,8 @@
 import json
+import logging
 import threading
 
-from sqlalchemy import event
+from sqlalchemy import event, inspect
 
 from app.config import get_settings
 from app.db import SessionLocal
@@ -10,6 +11,7 @@ from app.timeutil import utcnow
 
 _PENDING = "audit_pending"
 _lock = threading.Lock()
+logger = logging.getLogger("app.audit")
 
 
 class Actions:
@@ -90,22 +92,32 @@ def log_event(db, *, actor: User | None, action: str, target: str = "",
         "details": details or {},
         "ip": ip,
     }
-    db.info.setdefault(_PENDING, []).append(json.dumps(line, ensure_ascii=False))
+    db.info.setdefault(_PENDING, []).append((row, json.dumps(line, ensure_ascii=False)))
     return row
 
 
 @event.listens_for(SessionLocal, "after_commit")
 def _flush_jsonl(session) -> None:
-    lines = session.info.pop(_PENDING, None)
+    pending = session.info.pop(_PENDING, None)
+    if not pending:
+        return
+    # seules les lignes réellement persistées (hors savepoints annulés)
+    lines = [line for row, line in pending if inspect(row).persistent]
     if not lines:
         return
-    log_dir = get_settings().log_dir
-    log_dir.mkdir(parents=True, exist_ok=True)
-    with _lock:
-        with open(log_dir / "audit.jsonl", "a", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+    try:
+        log_dir = get_settings().log_dir
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with _lock:
+            with open(log_dir / "audit.jsonl", "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+    except OSError:
+        logger.error("écriture du JSONL d'audit impossible (%d ligne(s) perdue(s))",
+                     len(lines), exc_info=True)
 
 
-@event.listens_for(SessionLocal, "after_rollback")
-def _discard_jsonl(session) -> None:
-    session.info.pop(_PENDING, None)
+@event.listens_for(SessionLocal, "after_soft_rollback")
+def _discard_jsonl(session, previous_transaction) -> None:
+    # savepoint annulé : on garde les lignes antérieures (filtrées au commit)
+    if previous_transaction.parent is None:
+        session.info.pop(_PENDING, None)
