@@ -3,4 +3,4 @@ Bonjour,
 
 Le compte de {{ user_name }} ({{ user_email }}) doit être revu avant le {{ deadline }}. Sans confirmation, il sera suspendu.
 
-{{ base_url }}/users
+{{ base_url }}/admin/user-reviews

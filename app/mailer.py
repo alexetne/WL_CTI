@@ -3,6 +3,7 @@
 Un échec d'envoi ne bloque jamais une action : `queue` n'ajoute que des lignes à la session de
 l'appelant et n'élève jamais d'erreur ; l'envoi se fait à part, par `send_pending`."""
 import logging
+import re
 import smtplib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,26 +35,34 @@ _env = Environment(
     keep_trailing_newline=True,
 )
 
+_LINE_BREAKS = re.compile(r"[\r\n\u2028\u2029\x0b\x0c\x85]")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
 Transport = Callable[[EmailMessage], None]
 
 
 def _render(template: str, ctx: dict) -> tuple[str, str]:
     text = _env.get_template(f"{template}.txt").render(**ctx)
     subject, _, body = text.partition("\n")
-    subject = subject.strip()
+    subject = _LINE_BREAKS.sub(" ", subject).strip()
     if not subject:
         raise ValueError(f"gabarit {template} sans sujet")
     return subject, body.strip("\n") + "\n"
 
 
 def queue(db: Session, to: list[str], template: str, **ctx) -> None:
-    """Ajoute un mail par destinataire à la session de l'appelant. Ne commite pas, ne lève pas."""
+    """Ajoute un mail par destinataire à la session de l'appelant. Ne commite pas, ne lève pas.
+
+    Les destinataires contenant un caractère de contrôle sont écartés (journalisés)."""
     try:
         ctx.setdefault("base_url", get_settings().app_base_url.rstrip("/"))
         subject, body = _render(template, ctx)
         seen: set[str] = set()
         for addr in to:
             addr = (addr or "").strip()
+            if _CONTROL.search(addr):
+                logger.warning("destinataire ignoré (caractère de contrôle) : %r", addr)
+                continue
             if not addr or addr.lower() in seen:
                 continue
             seen.add(addr.lower())
@@ -113,7 +122,10 @@ def _short(exc: BaseException) -> str:
 
 def send_pending(db: Session, settings: Settings, transport: Transport | None = None) -> int:
     """Envoie les mails dus et renvoie leur nombre. Aucune transaction n'est ouverte pendant
-    l'échange SMTP : lecture puis fin de transaction, envoi, puis une courte transaction par mail."""
+    l'échange SMTP : lecture puis fin de transaction, envoi, puis une courte transaction par mail.
+
+    Livraison au moins une fois : si le processus s'arrête entre l'envoi et l'enregistrement,
+    le mail sera renvoyé."""
     if db.in_transaction():
         raise RuntimeError("send_pending() doit être appelé sans transaction ouverte")
 
@@ -133,13 +145,13 @@ def send_pending(db: Session, settings: Settings, transport: Transport | None = 
     send = transport or _smtp_transport(settings)
     sent = 0
     for snap in snapshots:
-        msg = EmailMessage()
-        msg["From"] = settings.mail_from
-        msg["To"] = snap.to_addr
-        msg["Subject"] = snap.subject
-        msg.set_content(snap.body)
         error: BaseException | None = None
         try:
+            msg = EmailMessage()
+            msg["From"] = settings.mail_from
+            msg["To"] = snap.to_addr
+            msg["Subject"] = snap.subject
+            msg.set_content(snap.body)
             send(msg)
         except Exception as e:  # noqa: BLE001 : tout échec d'envoi est réessayé
             error = e
@@ -185,7 +197,9 @@ def _admin_emails(db: Session) -> list[str]:
 
 
 def _alert_admins(db: Session, state_key: str, template: str, **ctx) -> None:
-    """Au plus un mail par heure et par type d'alerte. Met en file et commite, sans envoyer."""
+    """Au plus un mail par heure et par type d'alerte. Met en file et commite, sans envoyer.
+
+    Appeler avec une session propre : les chemins sans effet ou en erreur font db.rollback()."""
     try:
         last = _get(db, state_key)
         if last:

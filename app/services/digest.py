@@ -22,7 +22,9 @@ GROUPS: tuple[tuple[str, str], ...] = (
 
 
 def build_and_queue(db: Session, settings: Settings | None = None) -> bool:
-    """Met en file un digest par admin actif (24 h d'audit) et commite. False si rien à signaler."""
+    """Met en file un digest par admin actif (24 h d'audit) et commite. False si rien à signaler.
+
+    Appeler avec une session propre : le chemin « rien à signaler » fait db.rollback()."""
     since = utcnow() - timedelta(hours=24)
     rows = db.scalars(select(AuditLog).where(AuditLog.ts >= since,
                                              AuditLog.action.in_([a for a, _ in GROUPS]))

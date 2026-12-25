@@ -39,7 +39,8 @@ def test_queue_never_raises_on_bad_template_ctx(db, caplog):
         mailer.queue(db, ["a@example.com"], "inexistant")
     db.commit()
     assert db.query(MailOutbox).count() == 0
-    assert "mail" in caplog.text.lower()
+    assert "expiry_notice" in caplog.text and "inexistant" in caplog.text
+    assert "UndefinedError" in caplog.text and "TemplateNotFound" in caplog.text
 
 
 def test_queue_one_row_per_recipient_without_duplicates(db):
@@ -231,7 +232,7 @@ def test_password_reset_mail_has_only_the_link(db, settings):
     ("expiry_notice", dict(value="10.0.0.1", date="01/01/2027", entry_id=7), "/entries/7"),
     ("entry_review_due", dict(value="10.0.0.1", deadline="01/01/2027", entry_id=7), "/entries/7"),
     ("entry_escalated", dict(value="10.0.0.1", author="a@x.fr", entry_id=7), "/entries/7"),
-    ("user_review_due", dict(user_name="A", user_email="a@x.fr", deadline="01/01/2027"), "/users"),
+    ("user_review_due", dict(user_name="A", user_email="a@x.fr", deadline="01/01/2027"), "/admin/user-reviews"),
     ("file_failure", dict(error="e"), "/status"),
     ("file_blocked", dict(extra_count=2), "/status"),
     ("admin_digest", dict(groups=[dict(label="Ajouts", count=1, lines=["10.0.0.1"], more=0)]),
@@ -293,3 +294,28 @@ def test_default_transport_uses_smtplib(settings, monkeypatch, mode, cls, startt
     assert events[0] == (cls, "h", 25, 10)
     assert ("starttls" in events) is starttls
     assert ("login", "u", "p") in events and events[-1] == "send"
+
+
+def test_queue_sanitizes_subject_and_drops_bad_recipients(db, caplog):
+    with caplog.at_level(logging.WARNING):
+        mailer.queue(db, ["ok@example.com", "evil@example.com\nBcc: x@y.z", "a\u2028b@example.com"],
+                     "expiry_notice", value="10.0.0.1\r\nX-Evil: 1", date="d", entry_id=1)
+    db.commit()
+    rows = db.query(MailOutbox).all()
+    assert [r.to_addr for r in rows] == ["ok@example.com"]
+    assert not any(c in rows[0].subject for c in "\r\n\u2028")
+    assert "evil@example.com" in caplog.text
+
+
+def test_hostile_row_does_not_block_others(db, smtp):
+    db.add(MailOutbox(to_addr="bad@example.com\nBcc: x@y.z", subject="s", body="b"))
+    db.add(MailOutbox(to_addr="ok@example.com", subject="s\r\nX: y", body="b"))
+    db.add(MailOutbox(to_addr="good@example.com", subject="s", body="b"))
+    db.commit()
+    sent = []
+    assert mailer.send_pending(db, smtp, transport=_ok(sent)) == 1
+    assert [m["To"] for m in sent] == ["good@example.com"]
+    rows = {r.to_addr: r for r in db.query(MailOutbox)}
+    assert rows["bad@example.com\nBcc: x@y.z"].attempts == 1
+    assert rows["bad@example.com\nBcc: x@y.z"].last_error
+    assert rows["ok@example.com"].attempts == 1
