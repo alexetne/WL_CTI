@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}État - WL CTI{% endblock %}
+{% block content %}
+<h1>État</h1>
+{% if message %}<div class="banner error" role="alert">{{ message }}</div>{% endif %}
+{% if ok %}<div class="banner ok" role="status">{{ ok }}</div>{% endif %}
+<section class="card">
+  <h2>Fichier pare-feu</h2>
+  <dl class="details">
+    <dt>Chemin</dt><dd><code>{{ file.path }}</code></dd>
+    <dt>Dernière écriture</dt><dd>{% if file.written_at %}{{ file.written_at|dt }}{% else %}<span class="muted">jamais</span>{% endif %}</dd>
+    <dt>Lignes</dt><dd>{{ file.lines if file.lines is not none else "?" }}</dd>
+    <dt>Hash (SHA-256)</dt><dd>{% if file.hash %}<code title="début du hash">{{ file.hash }}…</code>{% endif %}</dd>
+    <dt>Erreur</dt><dd>{% if file.error %}<span class="error">{{ file.error }}</span>{% else %}aucune{% endif %}</dd>
+  </dl>
+  {% if file.empty %}<p class="banner">Le fichier est vide : le pare-feu ne laisse passer aucune entrée de cette liste.</p>{% endif %}
+</section>
+{% if file.blocked %}
+<section class="card">
+  <h2 class="error">Écriture bloquée</h2>
+  <p>Le fichier cible contient {{ file.extra_count }} ligne(s) absente(s) de la base. Le dernier fichier est conservé tant que l'écrasement n'est pas confirmé.</p>
+  <pre class="card">{% for l in file.extra %}{{ l }}
+{% endfor %}{% if file.extra_count > file.extra|length %}… et {{ file.extra_count - file.extra|length }} autre(s)
+{% endif %}</pre>
+  {% if can_force %}
+  <form method="post" action="/status/force-overwrite" class="actions-bar">{{ csrf_field(csrf_token) }}
+    <label class="check"><input type="checkbox" name="confirm" value="1" required style="width:auto;display:inline-block"> je confirme l'écrasement du fichier par le contenu de la base</label>
+    <button type="submit" class="danger">Écraser le fichier</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+<section class="card">
+  <h2>Mails et flux</h2>
+  <dl class="details">
+    <dt>Dernier envoi réussi</dt><dd>{% if mail.ok_at %}{{ mail.ok_at|dt }}{% else %}<span class="muted">aucun</span>{% endif %}</dd>
+    <dt>Mail</dt><dd>{% if mail.error %}<span class="error">KO : {{ mail.error }}</span>{% else %}OK{% endif %}</dd>
+    <dt>Flux HTTP</dt><dd>{% if feed.enabled %}activé : <code>{{ feed.url }}</code>{% else %}désactivé{% endif %}</dd>
+    <dt>Dernier accès du pare-feu</dt><dd>{% if feed.last_access_at %}{{ feed.last_access_at|dt }}{% else %}<span class="muted">jamais</span>{% endif %}</dd>
+  </dl>
+</section>
+<section class="card">
+  <h2>Prochaines exécutions</h2>
+  {% if scheduler %}
+  <dl class="details">{% for j in jobs %}<dt>{{ j.label }}</dt><dd>{{ j.next|dt if j.next else "en pause" }}</dd>{% endfor %}</dl>
+  {% else %}<p class="muted">Planificateur arrêté.</p>{% endif %}
+</section>
+{% endblock %}

@@ -15,12 +15,13 @@ from urllib.parse import urlsplit
 from fastapi import Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.templating import Jinja2Templates
+from sqlalchemy import select
 from markupsafe import Markup, escape
 
 from app import policy
 from app.config import Settings, get_settings
 from app.db import get_db
-from app.models import Session, User
+from app.models import AppState, Session, User
 from app.security import password_expired
 from app.timeutil import to_local, utcnow
 
@@ -28,7 +29,8 @@ COOKIE_NAME = "wl_session"
 LAST_SEEN_THROTTLE_SECONDS = 60
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 NAV_PERMISSIONS = ("entry.read", "log.read_own", "log.read_team", "log.read_all", "user.manage",
-                   "team.manage", "role.manage", "review.users", "system.status")
+                   "team.manage", "role.manage", "review.users", "system.status",
+                   "system.force_overwrite")
 FORCED_CHANGE_PATHS = ("/account/password", "/logout")
 GENERIC_LOGIN_ERROR = "Identifiants invalides ou compte indisponible."
 
@@ -234,10 +236,27 @@ def render(request: Request, name: str, ctx: dict | None = None, status_code: in
         "user": getattr(request.state, "user", None),
         "nav": getattr(request.state, "nav", {}),
         "csrf_token": getattr(request.state, "csrf_token", ""),
+        "banner": getattr(request.state, "banner", None),
         "flash": None,
     }
     context.update(ctx or {})
     return templates.TemplateResponse(request, name, context, status_code=status_code)
+
+
+# ---------------------------------------------------------- bandeau global
+
+BANNER_KEYS = ("file.blocked", "file.last_error", "mail.last_error")
+
+
+def banner_state(db) -> dict | None:
+    """État du bandeau global, lu avec la session de la requête (jamais une seconde session :
+    BEGIN IMMEDIATE). None si tout va bien. N'ouvre ni ne termine de transaction lui-même."""
+    values = dict(db.execute(
+        select(AppState.key, AppState.value).where(AppState.key.in_(BANNER_KEYS))).all())
+    state = {"file_blocked": values.get("file.blocked") == "true",
+             "file_error": values.get("file.last_error") or "",
+             "mail_error": values.get("mail.last_error") or ""}
+    return state if any(state.values()) else None
 
 
 # --------------------------------------------------------------- session
@@ -249,7 +268,8 @@ def _deny(request: Request, to: str = "/login") -> HTTPException:
 
 
 def _load_session(request: Request, db, settings: Settings):
-    """Retourne (user, session, changement_requis, permissions) ; termine la transaction."""
+    """Retourne (user, session, changement_requis, permissions, bandeau) ; termine la
+    transaction."""
     try:
         raw = request.cookies.get(COOKIE_NAME)
         if not raw:
@@ -268,8 +288,9 @@ def _load_session(request: Request, db, settings: Settings):
             sess.last_seen_at = now
         forced = bool(user.must_change_password) or password_expired(user, settings)
         perms = policy.permissions_of(user)
+        banner = banner_state(db)
         db.commit()
-        return user, sess, forced, perms
+        return user, sess, forced, perms, banner
     except BaseException:
         db.rollback()
         raise
@@ -293,9 +314,12 @@ async def current_user(request: Request, db=Depends(get_db),
     """Utilisateur authentifié (session serveur, inactivité, état du compte, CSRF, changement
     de mot de passe forcé). Termine toujours sa transaction et pose sur `request.state` :
     `user` (attributs scalaires chargés, utilisable après la fermeture de la session),
-    `session`, `csrf_token` et `nav` (dict de booléens, clés = NAV_PERMISSIONS)."""
-    user, sess, forced, perms = await run_in_threadpool(_load_session, request, db, settings)
+    `session`, `csrf_token`, `nav` (dict de booléens, clés = NAV_PERMISSIONS) et `banner`
+    (état du bandeau global, voir `banner_state`)."""
+    user, sess, forced, perms, banner = await run_in_threadpool(_load_session, request, db,
+                                                                settings)
     request.state.nav = {p: p in perms for p in NAV_PERMISSIONS}
+    request.state.banner = banner
     request.state.user = user
     request.state.session = sess
     request.state.csrf_token = sess.csrf_token
@@ -317,6 +341,20 @@ def require(perm: str):
             ok = policy.has(user, perm)
         finally:
             db.commit()  # la lecture des permissions ouvre une transaction (rien en attente)
+        if not ok:
+            raise HTTPException(status_code=403,
+                                detail="Vous n'avez pas le droit d'accéder à cette page.")
+        return user
+    return dep
+
+
+def require_any(*perms: str):
+    """Comme `require`, avec au moins une des permissions."""
+    def dep(user: User = Depends(current_user), db=Depends(get_db)) -> User:
+        try:
+            ok = any(policy.has(user, p) for p in perms)
+        finally:
+            db.commit()
         if not ok:
             raise HTTPException(status_code=403,
                                 detail="Vous n'avez pas le droit d'accéder à cette page.")

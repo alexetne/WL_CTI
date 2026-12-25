@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Rôles - WL CTI{% endblock %}
+{% block content %}
+<h1>Rôles et permissions</h1>
+{% if message %}<div class="banner error" role="alert">{{ message }}</div>{% endif %}
+{% if ok %}<div class="banner ok" role="status">{{ ok }}</div>{% endif %}
+<p class="muted">Chaque colonne s'enregistre séparément. Le rôle Admin est verrouillé ; un rôle plus privilégié que le vôtre n'est pas modifiable.</p>
+<div class="card flush">
+<table class="grid">
+  <thead><tr><th>Permission</th>{% for c in cols %}<th scope="col">{{ c.name }}{% if c.locked %}<br><span class="muted">verrouillé</span>{% endif %}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr><td>{{ r.label }} <code class="muted">{{ r.perm }}</code></td>
+    {% for c in cols %}<td{% if not c.editable %} class="locked"{% endif %}><input type="checkbox" name="perms" value="{{ r.perm }}" form="role-{{ c.id }}" aria-label="{{ c.name }} : {{ r.label }}"{% if r.perm in c.perms %} checked{% endif %}{% if not c.editable %} disabled{% endif %}></td>{% endfor %}
+  </tr>
+  {% endfor %}
+  <tr><td></td>
+    {% for c in cols %}<td>{% if c.editable %}<form method="post" action="/admin/roles/{{ c.id }}" id="role-{{ c.id }}">{{ csrf_field(csrf_token) }}<button type="submit" class="small">Enregistrer</button></form>{% endif %}</td>{% endfor %}
+  </tr>
+  </tbody>
+</table>
+</div>
+<details class="card"{% if form.name %} open{% endif %}>
+  <summary><strong>Créer un rôle</strong></summary>
+  <form method="post" action="/admin/roles">{{ csrf_field(csrf_token) }}
+    <label>Nom <input type="text" name="name" required value="{{ form.name }}"></label>
+    <fieldset class="checks"><legend>Permissions (seulement celles que vous détenez)</legend>
+      {% for r in rows %}<label><input type="checkbox" name="perms" value="{{ r.perm }}"{% if r.perm in form.perms %} checked{% endif %}{% if r.perm not in mine %} disabled{% endif %}> {{ r.label }}</label>{% endfor %}
+    </fieldset>
+    <button type="submit" class="primary">Créer</button>
+  </form>
+</details>
+{% endblock %}

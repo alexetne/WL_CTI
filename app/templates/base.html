@@ -19,8 +19,12 @@
       <a href="/todo"{% if path == "/todo" %} aria-current="page"{% endif %}>À traiter{% if todo_count %} <span class="badge">({{ todo_count }})</span>{% endif %}</a>
       {% if nav["log.read_own"] or nav["log.read_team"] or nav["log.read_all"] %}<a href="/logs"{% if path.startswith("/logs") %} aria-current="page"{% endif %}>Journal</a>{% endif %}
       <a href="/account"{% if path.startswith("/account") %} aria-current="page"{% endif %}>Mon compte</a>
+      {% if nav["user.manage"] %}<a href="/admin/users"{% if path.startswith("/admin/users") %} aria-current="page"{% endif %}>Utilisateurs</a>{% endif %}
+      {% if nav["team.manage"] %}<a href="/admin/teams"{% if path.startswith("/admin/teams") %} aria-current="page"{% endif %}>Équipes</a>{% endif %}
+      {% if nav["role.manage"] %}<a href="/admin/roles"{% if path.startswith("/admin/roles") %} aria-current="page"{% endif %}>Rôles</a>{% endif %}
+      {% if nav["review.users"] or nav["user.manage"] %}<a href="/admin/user-reviews"{% if path.startswith("/admin/user-reviews") %} aria-current="page"{% endif %}>Comptes à revoir</a>{% endif %}
+      {% if nav["system.status"] %}<a href="/status"{% if path == "/status" %} aria-current="page"{% endif %}>État</a>{% endif %}
       {% endif %}
-      {# la suite de la navigation (tâche 14) #}
       {% block nav %}{% endblock %}
     </nav>
     {% if user %}
@@ -31,6 +35,18 @@
     </form>
     {% endif %}
   </header>
+  {% if user and banner %}
+  <div class="banner alert" role="alert">
+    {% if nav["system.status"] %}
+      {% if banner.file_blocked %}<strong>Écriture du fichier pare-feu bloquée</strong> : le fichier cible contient des entrées absentes de la base.{% endif %}
+      {% if banner.file_error %}<strong>Erreur d'écriture du fichier pare-feu</strong> : {{ banner.file_error }}.{% endif %}
+      {% if banner.mail_error %}<strong>Envoi des mails en échec</strong> : {{ banner.mail_error }}.{% endif %}
+      <a href="/status">Voir la page État</a>
+    {% else %}
+      Incident technique en cours : les administrateurs sont prévenus.
+    {% endif %}
+  </div>
+  {% endif %}
   <div id="banners">
     {% block banner %}{% if flash %}<div class="banner">{{ flash }}</div>{% endif %}{% endblock %}
   </div>

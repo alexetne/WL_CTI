@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Équipes - WL CTI{% endblock %}
+{% macro perm_select(value) -%}
+<select name="can_permanent">
+  <option value="">Non précisé (refusées)</option>
+  <option value="1"{% if value == "1" %} selected{% endif %}>Autorisées</option>
+  <option value="0"{% if value == "0" %} selected{% endif %}>Refusées</option>
+</select>
+{%- endmacro %}
+{% block content %}
+<h1>Équipes et périmètres</h1>
+{% if message %}<div class="banner error" role="alert">{{ message }}</div>{% endif %}
+{% if ok %}<div class="banner ok" role="status">{{ ok }}</div>{% endif %}
+<details class="card"{% if form.name %} open{% endif %}>
+  <summary><strong>Créer une équipe</strong></summary>
+  <form method="post" action="/admin/teams" class="formgrid">{{ csrf_field(csrf_token) }}
+    <label>Nom <input type="text" name="name" required value="{{ form.name or '' }}"></label>
+    <label>TTL max (jours) <input type="number" min="1" name="ttl_max_days" value="{{ form.ttl_max_days or '' }}"></label>
+    <label>Entrées permanentes {{ perm_select(form.can_permanent or "") }}</label>
+    <button type="submit" class="primary">Créer</button>
+  </form>
+</details>
+{% if teams %}
+<div class="card flush">
+<table class="entries">
+  <thead><tr><th>Équipe</th><th>Membres</th><th>Périmètres</th></tr></thead>
+  <tbody>
+  {% for t in teams %}
+  <tr>
+    <td>
+      <form method="post" action="/admin/teams/{{ t.id }}/update">{{ csrf_field(csrf_token) }}
+        <label class="sr" for="name-{{ t.id }}">Nom de l'équipe</label>
+        <input type="text" id="name-{{ t.id }}" name="name" required value="{{ t.name }}">
+        <label>TTL max (jours) <input type="number" min="1" name="ttl_max_days" value="{{ t.ttl_max_days }}"></label>
+        <label>Permanent {{ perm_select(t.can_permanent) }}</label>
+        <button type="submit" class="small">Enregistrer</button>
+      </form>
+    </td>
+    <td class="inline-forms">
+      {% for m in t.members %}
+      <div>{{ m.email }}{% if not m.active %} <span class="muted">({{ m.state_label }})</span>{% endif %}
+        <form method="post" action="/admin/teams/{{ t.id }}/members/{{ m.id }}/remove">{{ csrf_field(csrf_token) }}<button type="submit" class="link" aria-label="Retirer {{ m.email }} de {{ t.name }}">retirer</button></form></div>
+      {% else %}<p class="muted">Aucun membre.</p>{% endfor %}
+      <form method="post" action="/admin/teams/{{ t.id }}/members">{{ csrf_field(csrf_token) }}
+        <input type="email" name="email" required placeholder="adresse e-mail" aria-label="Membre à ajouter à {{ t.name }}">
+        <button type="submit" class="small">Ajouter</button></form>
+    </td>
+    <td class="inline-forms">
+      {% for s in t.scopes %}
+      <div><code>{{ s.cidr }}</code>
+        <form method="post" action="/admin/teams/{{ t.id }}/scopes/{{ s.id }}/remove">{{ csrf_field(csrf_token) }}<button type="submit" class="link" aria-label="Retirer {{ s.cidr }} de {{ t.name }}">retirer</button></form></div>
+      {% else %}<p class="muted">Aucun périmètre : aucun ajout possible.</p>{% endfor %}
+      <form method="post" action="/admin/teams/{{ t.id }}/scopes">{{ csrf_field(csrf_token) }}
+        <input type="text" name="cidr" required placeholder="10.20.0.0/16" aria-label="Périmètre à ajouter à {{ t.name }}">
+        <button type="submit" class="small">Ajouter</button></form>
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="card">Aucune équipe.</p>
+{% endif %}
+{% endblock %}

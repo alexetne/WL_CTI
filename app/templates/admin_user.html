@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+{% block title %}{{ t.email }} - Utilisateurs - WL CTI{% endblock %}
+{% block content %}
+<p><a href="/admin/users">&larr; Utilisateurs</a></p>
+<h1>{{ t.email }} <span class="tag{% if t.state != 'active' %} danger{% endif %}">{{ t.state_label }}</span>{% if t.locked %} <span class="tag danger">Verrouillé</span>{% endif %}</h1>
+{% if temp_password %}
+<div class="secret" role="status">
+  <p>Mot de passe temporaire, affiché <strong>une seule fois</strong> : <code id="temp-password">{{ temp_password }}</code></p>
+  <p class="muted">Transmettez-le par un autre canal que le mail. Le changement sera imposé à la prochaine connexion.</p>
+</div>
+{% endif %}
+{% if message %}<div class="banner error" role="alert">{{ message }}</div>{% endif %}
+{% if ok %}<div class="banner ok" role="status">{{ ok }}</div>{% endif %}
+{% if not can_admin %}<p class="muted">Vous ne pouvez pas administrer ce compte (le vôtre, ou un compte plus privilégié que vous).</p>{% endif %}
+
+<section class="card">
+  <dl class="details">
+    <dt>Rôle</dt><dd>{{ t.role }}</dd>
+    <dt>État</dt><dd>{{ t.state_label }}{% if t.reason %} ({{ t.reason }}){% endif %}</dd>
+    <dt>Créé le</dt><dd>{{ t.created_at|dt }}</dd>
+    <dt>Dernière connexion</dt><dd>{{ t.last_login_at|dt or "jamais" }}</dd>
+    <dt>Échecs de connexion</dt><dd>{{ t.failed_logins }}{% if t.locked %}, verrouillé jusqu'au {{ t.locked_until|dt }}{% endif %}</dd>
+    <dt>Revue du compte</dt><dd>{% if t.next_review_at %}prochaine le {{ t.next_review_at|dt }}{% endif %}{% if t.last_reviewed_at %} ; dernière le {{ t.last_reviewed_at|dt }}{% if t.reviewer %} par {{ t.reviewer }}{% endif %}{% endif %}</dd>
+    {% if t.must_change_password %}<dt>Mot de passe</dt><dd>changement imposé à la prochaine connexion</dd>{% endif %}
+  </dl>
+</section>
+
+{% if can_admin %}
+<section class="card">
+  <h2>Actions</h2>
+  <div class="actions-bar">
+    {% if t.state == "active" %}
+    <form method="post" action="/admin/users/{{ t.id }}/suspend">{{ csrf_field(csrf_token) }}
+      <input type="text" name="reason" maxlength="100" placeholder="Motif (manuel)" aria-label="Motif de suspension">
+      <button type="submit" class="danger small">Suspendre</button></form>
+    {% elif can_reactivate %}
+    <form method="post" action="/admin/users/{{ t.id }}/reactivate">{{ csrf_field(csrf_token) }}
+      <input type="date" name="valid_until" aria-label="Nouvelle fin de validité (facultatif)" title="Nouvelle fin de validité (facultatif)">
+      <button type="submit" class="small">Réactiver</button></form>
+    {% endif %}
+    {% if t.state != "disabled" %}
+    <form method="post" action="/admin/users/{{ t.id }}/disable">{{ csrf_field(csrf_token) }}
+      <button type="submit" class="danger small">Désactiver</button></form>
+    {% endif %}
+    {% if t.locked or t.failed_logins %}
+    <form method="post" action="/admin/users/{{ t.id }}/unlock">{{ csrf_field(csrf_token) }}
+      <button type="submit" class="small">Déverrouiller</button></form>
+    {% endif %}
+    <form method="post" action="/admin/users/{{ t.id }}/reset-password">{{ csrf_field(csrf_token) }}
+      <button type="submit" class="small">Réinitialiser le mot de passe</button></form>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Attributs</h2>
+  <form method="post" action="/admin/users/{{ t.id }}/update">{{ csrf_field(csrf_token) }}
+    <div class="formgrid">
+      <label>Nom <input type="text" name="name" required value="{{ t.name }}"></label>
+      <label>Fin de validité <input type="date" name="valid_until" value="{{ t.valid_until }}"></label>
+      <label>TTL max personnel (jours) <input type="number" min="1" name="ttl_max_days" value="{{ t.ttl_max_days }}"></label>
+      <label>Entrées permanentes
+        <select name="can_permanent">
+          <option value="">Selon l'équipe</option>
+          <option value="1"{% if t.can_permanent == "1" %} selected{% endif %}>Autorisées</option>
+          <option value="0"{% if t.can_permanent == "0" %} selected{% endif %}>Refusées</option>
+        </select>
+      </label>
+      <button type="submit" class="primary">Enregistrer</button>
+    </div>
+  </form>
+  <form method="post" action="/admin/users/{{ t.id }}/role" class="formgrid">{{ csrf_field(csrf_token) }}
+    <label>Rôle
+      <select name="role_id">
+        {% for r in roles %}<option value="{{ r.id }}"{% if r.id == t.role_id %} selected{% endif %}>{{ r.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <button type="submit">Changer le rôle</button>
+  </form>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Équipes et périmètres personnels</h2>
+  <p>Équipes : {% for tm in member_teams %}{{ tm.name }}{% if can_teams and can_admin %}
+    <form method="post" action="/admin/users/{{ t.id }}/teams/{{ tm.id }}/remove" class="inline">{{ csrf_field(csrf_token) }}<button type="submit" class="link" aria-label="Retirer de {{ tm.name }}">(retirer)</button></form>{% endif %}{% if not loop.last %}, {% endif %}{% else %}<span class="muted">aucune</span>{% endfor %}</p>
+  <p>Périmètres personnels : {% for s in scopes %}<code>{{ s.cidr }}</code>{% if can_teams and can_admin %}
+    <form method="post" action="/admin/users/{{ t.id }}/scopes/{{ s.id }}/remove" class="inline">{{ csrf_field(csrf_token) }}<button type="submit" class="link" aria-label="Retirer {{ s.cidr }}">(retirer)</button></form>{% endif %}{% if not loop.last %}, {% endif %}{% else %}<span class="muted">aucun</span>{% endfor %}</p>
+  {% if can_teams and can_admin %}
+  <div class="actions-bar">
+    {% if other_teams %}
+    <form method="post" action="/admin/users/{{ t.id }}/teams">{{ csrf_field(csrf_token) }}
+      <select name="team_id" aria-label="Équipe">{% for tm in other_teams %}<option value="{{ tm.id }}">{{ tm.name }}</option>{% endfor %}</select>
+      <button type="submit" class="small">Ajouter à l'équipe</button></form>
+    {% endif %}
+    <form method="post" action="/admin/users/{{ t.id }}/scopes">{{ csrf_field(csrf_token) }}
+      <input type="text" name="cidr" required placeholder="10.20.0.0/16" aria-label="Périmètre personnel">
+      <button type="submit" class="small">Ajouter le périmètre</button></form>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card flush">
+  <h2>Sessions actives</h2>
+  {% if sessions %}
+  <table class="entries"><thead><tr><th>Session</th><th>Ouverte le</th><th>Dernière activité</th><th>IP</th></tr></thead><tbody>
+  {% for s in sessions %}<tr><td><code>{{ s.handle }}</code></td><td>{{ s.created_at|dt }}</td><td>{{ s.last_seen_at|dt }}</td><td>{{ s.ip }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% if can_admin %}
+  <form method="post" action="/admin/users/{{ t.id }}/revoke-sessions" class="pad">{{ csrf_field(csrf_token) }}
+    <button type="submit" class="danger small">Révoquer toutes les sessions</button></form>
+  {% endif %}
+  {% else %}<p class="muted pad">Aucune session active.</p>{% endif %}
+</section>
+{% endblock %}

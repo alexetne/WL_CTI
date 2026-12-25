@@ -1,0 +1,16 @@
+<tr id="review-{{ r.id }}"{% if r.done %} class="inactive"{% endif %}>
+  <td>{{ r.email }}<br><span class="muted">{{ r.name }}</span></td>
+  <td>{{ r.role }}</td>
+  <td>{{ r.teams|join(", ") }}</td>
+  <td>{{ r.next_review_at|dt }}</td>
+  <td>{{ r.last_login_at|dt or "jamais" }}</td>
+  <td class="actions">
+    {% if not r.done %}
+    <form method="post" action="/admin/user-reviews/{{ r.id }}/confirm" hx-post="/admin/user-reviews/{{ r.id }}/confirm" hx-target="#review-{{ r.id }}" hx-swap="outerHTML">
+      {{ csrf_field(csrf_token) }}<button type="submit" class="primary small">Confirmer</button></form>
+    <form method="post" action="/admin/user-reviews/{{ r.id }}/suspend" hx-post="/admin/user-reviews/{{ r.id }}/suspend" hx-target="#review-{{ r.id }}" hx-swap="outerHTML">
+      {{ csrf_field(csrf_token) }}<button type="submit" class="danger small">Suspendre</button></form>
+    {% endif %}
+    {% if r.msg %}<p class="rowmsg {{ r.msg_kind }}" role="status">{{ r.msg }}</p>{% endif %}
+  </td>
+</tr>
