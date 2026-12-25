@@ -8,7 +8,7 @@
   <h1>Ajouter à la liste blanche</h1>
   {# l'aperçu est déclenché par un conteneur et non par le <form> : htmx valide un <form> avant
      d'envoyer, et la justification (required) vide bloquerait l'aperçu en direct #}
-  <div hx-post="/validate" hx-trigger="input changed delay:300ms" hx-include="#add-form"
+  <div hx-post="/validate" hx-trigger="input changed delay:300ms" hx-include="#add-form" hx-sync="this:replace"
        hx-target="#preview" hx-swap="innerHTML">
   <form method="post" action="/entries" id="add-form">
     {{ csrf_field(csrf_token) }}

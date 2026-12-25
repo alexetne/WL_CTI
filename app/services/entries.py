@@ -20,6 +20,18 @@ Status = Literal["added", "duplicate", "invalid", "denied"]
 logger = logging.getLogger("app.entries")
 
 
+MAX_LINES = 5000
+
+
+@dataclass(frozen=True)
+class Existing:
+    """Instantané d'une entrée active (aucun objet ORM ne sort de la lecture)."""
+    id: int
+    author_id: int
+    author: str
+    created_at: datetime
+
+
 @dataclass
 class LineResult:
     raw: str
@@ -27,7 +39,7 @@ class LineResult:
     status: Status
     warnings: list[Warn] = field(default_factory=list)
     message: str = ""
-    existing: Entry | None = None
+    existing: Existing | None = None
 
 
 @dataclass
@@ -36,52 +48,89 @@ class _Plan:
     network: netutil.Network | None = None
 
 
-def _active_values(db: Session) -> list[str]:
-    return [v for (v,) in db.query(Entry.value).filter(Entry.status == "active")]
+@dataclass
+class _Context:
+    """Ce que l'aperçu et l'ajout lisent en base, en une courte transaction."""
+    active: dict[str, Existing]
+    rights: policy.AddRights
+    team_id: int | None
+    team_name: str | None
+    denial: str | None
+
+
+def _active_index(db: Session) -> dict[str, Existing]:
+    rows = db.execute(select(Entry.value, Entry.id, Entry.author_id, User.email, Entry.created_at)
+                      .outerjoin(User, User.id == Entry.author_id)
+                      .where(Entry.status == "active"))
+    return {v: Existing(i, a, email or "inconnu", c) for v, i, a, email, c in rows}
+
+
+def _snapshot(db: Session, entry: Entry) -> Existing:
+    author = db.get(User, entry.author_id)
+    return Existing(entry.id, entry.author_id, author.email if author else "inconnu",
+                    entry.created_at)
 
 
 def _active_entry(db: Session, value: str) -> Entry | None:
     return db.scalars(select(Entry).where(Entry.value == value, Entry.status == "active")).first()
 
 
-def _duplicate_message(db: Session, existing: Entry | None) -> str:
+def _duplicate_message(existing: Existing | None) -> str:
     if existing is None:
         return "Déjà présent."
-    author = db.get(User, existing.author_id)
-    who = author.email if author is not None else "inconnu"
-    return f"Déjà présent, ajouté par {who} le {to_local(existing.created_at):%d/%m/%Y}."
+    return (f"Déjà présent, ajouté par {existing.author} le "
+            f"{to_local(existing.created_at):%d/%m/%Y}.")
 
 
-def _global_denial(db: Session, user: User, kind: str, team_id: int | None,
-                   until: date | None, now: datetime) -> tuple[str | None, int | None, datetime | None, int | None]:
-    """(refus commun à toutes les lignes, équipe retenue, expiration, durée en jours)."""
-    expires_at = None
-    ttl_days = None
-    if kind == "temp" and until is not None:
-        expires_at = end_of_day_local(until)
-        if expires_at <= now:
-            return "La date choisie est déjà passée.", None, None, None
-        ttl_days = max(1, (until - to_local(now).date()).days)
-    if team_id is None:
-        teams = policy.team_ids_of(user)
-        if not teams:
-            return ("Vous n'appartenez à aucune équipe : indiquez une équipe pour ajouter une entrée.",
-                    None, expires_at, ttl_days)
-        team_id = teams[0]
-    elif db.get(Team, team_id) is None:
-        return "Équipe inconnue.", None, expires_at, ttl_days
-    elif not policy.can_use_team(user, team_id):
-        return "Vous ne faites pas partie de cette équipe.", None, expires_at, ttl_days
-    return None, team_id, expires_at, ttl_days
+def _count_lines(text: str) -> None:
+    n = sum(1 for line in text.splitlines() if line.strip())
+    if n > MAX_LINES:
+        raise ValueError(f"Trop de lignes : {MAX_LINES} au maximum par saisie ({n} reçues). "
+                         "Découpez la liste en plusieurs ajouts.")
+
+
+def _read_context(db: Session, user: User, team_id: int | None) -> _Context:
+    """Une seule courte lecture (BEGIN IMMEDIATE : elle tient le verrou d'écriture), puis
+    fin de transaction : l'analyse du collage se fait ensuite sans verrou."""
+    if db.new or db.dirty or db.deleted:
+        raise RuntimeError("travail en attente avant appel de service")
+    try:
+        rights = policy.add_rights(user)
+        active = _active_index(db)
+        denial, team_name = None, None
+        if team_id is None:
+            if not rights.team_ids:
+                denial = ("Vous n'appartenez à aucune équipe : indiquez une équipe pour "
+                          "ajouter une entrée.")
+            else:
+                team_id = rights.team_ids[0]
+        if team_id is not None and denial is None:
+            team = db.get(Team, team_id)
+            if team is None:
+                denial, team_id = "Équipe inconnue.", None
+            elif not policy.can_use_team_with(rights, team_id):
+                denial, team_id = "Vous ne faites pas partie de cette équipe.", None
+            else:
+                team_name = team.name
+    finally:
+        db.commit()  # lecture seule : libère le verrou sans expirer les objets chargés
+    return _Context(active, rights, team_id, team_name, denial)
 
 
 def _plan(db: Session, user: User, text: str, *, kind: str, ttl_days: int | None,
           until: date | None, team_id: int | None, settings: Settings):
+    _count_lines(text)
+    ctx = _read_context(db, user, team_id)
     now = utcnow()
-    denial, team_id, expires_at, until_ttl = _global_denial(db, user, kind, team_id, until, now)
-    if until_ttl is not None:
-        ttl_days = until_ttl
-    parsed = netutil.parse_batch(text, _active_values(db), settings.warn_prefix_v4,
+    denial, expires_at = ctx.denial, None
+    if kind == "temp" and until is not None:
+        expires_at = end_of_day_local(until)
+        if expires_at <= now:
+            denial = "La date choisie est déjà passée."
+        else:
+            ttl_days = max(1, (until - to_local(now).date()).days)
+    # hors transaction : analyse et décisions sans aucune requête
+    parsed = netutil.parse_batch(text, list(ctx.active), settings.warn_prefix_v4,
                                  settings.warn_prefix_v6)
     plans: list[_Plan] = []
     for p in parsed:
@@ -90,30 +139,31 @@ def _plan(db: Session, user: User, text: str, *, kind: str, ttl_days: int | None
             continue
         reason = denial
         if reason is None:
-            decision = policy.check_add(user, p.network, kind, ttl_days)
+            decision = policy.decide_add(ctx.rights, p.network, kind, ttl_days)
             reason = None if decision.allowed else decision.reason
         if reason is not None:
             plans.append(_Plan(LineResult(p.raw, p.value, "denied", [], reason)))
         elif p.status == "duplicate":
-            existing = _active_entry(db, p.value)
+            existing = ctx.active.get(p.value)
             if existing is None:
                 plans.append(_Plan(LineResult(p.raw, p.value, "duplicate", [],
                                               "Doublon dans la saisie.")))
             else:
                 plans.append(_Plan(LineResult(p.raw, p.value, "duplicate", [],
-                                              _duplicate_message(db, existing), existing)))
+                                              _duplicate_message(existing), existing)))
         else:
             plans.append(_Plan(LineResult(p.raw, p.value, "added", p.warnings,
                                           "Ajouté." if not p.warnings else
                                           "Ajouté avec avertissement : "
                                           + " ".join(w.message for w in p.warnings)), p.network))
-    return plans, team_id, expires_at, ttl_days, now
+    return plans, ctx, expires_at, ttl_days, now
 
 
 def preview(db: Session, user: User, text: str, *, kind: str, ttl_days: int | None,
             until: date | None = None, team_id: int | None = None,
             settings: Settings | None = None) -> list[LineResult]:
-    """Statut que donnerait l'ajout, sans aucune écriture."""
+    """Statut que donnerait l'ajout, sans aucune écriture (et sans transaction ouverte au
+    retour)."""
     settings = settings or get_settings()
     plans, *_ = _plan(db, user, text, kind=kind, ttl_days=ttl_days, until=until,
                       team_id=team_id, settings=settings)
@@ -123,61 +173,67 @@ def preview(db: Session, user: User, text: str, *, kind: str, ttl_days: int | No
 def add_entries(db: Session, user: User, text: str, *, kind: str, ttl_days: int | None,
                 until: date | None, team_id: int | None, reason: str, ip: str | None,
                 settings: Settings | None = None) -> list[LineResult]:
+    """Lecture courte, analyse hors transaction, puis une transaction d'écriture pour les seuls
+    ajouts (l'index unique partiel garde contre un doublon concurrent)."""
     settings = settings or get_settings()
     reason = (reason or "").strip()
     if not reason:
         raise ValueError("Justification obligatoire")
-    plans, team_id, expires_at, ttl_days, now = _plan(
+    plans, ctx, expires_at, ttl_days, now = _plan(
         db, user, text, kind=kind, ttl_days=ttl_days, until=until, team_id=team_id,
         settings=settings)
-    team = db.get(Team, team_id) if team_id is not None else None
+    team_id = ctx.team_id
     added = 0
-    for plan in plans:
-        r = plan.result
-        if r.status == "added":
-            entry = Entry(
-                value=r.value, ip_version=plan.network.version, author_id=user.id,
-                team_id=team_id, reason=reason, kind=kind,
-                ttl_days=ttl_days if kind == "temp" else None, created_at=now,
-                expires_at=expires_at if kind == "temp" else None,
-            )
-            if kind == "temp" and expires_at is None:
-                entry.expires_at = now + timedelta(days=ttl_days)
-            if kind == "perm":
-                entry.next_review_at = now + timedelta(days=settings.review_interval_days)
-            try:
-                with db.begin_nested():
-                    db.add(entry)
-                    db.flush()
-            except IntegrityError:
-                existing = _active_entry(db, r.value)
-                if existing is None:
-                    raise  # pas une collision d'unicité : ne rien masquer
-                r.status, r.existing, r.warnings = "duplicate", existing, []
-                r.message = _duplicate_message(db, existing)
-            else:
-                added += 1
-                log_event(db, actor=user, action=Actions.ENTRY_ADDED, target=r.value, ip=ip,
-                          details={"id": entry.id, "value": r.value, "kind": kind,
-                                   "expires_at": entry.expires_at.isoformat() if entry.expires_at else None,
-                                   "team": team.name if team else None,
-                                   "warnings": [w.code for w in r.warnings]})
-                continue
-        if r.status == "duplicate":
-            author = db.get(User, r.existing.author_id) if r.existing else None
-            details = {"existing_id": r.existing.id if r.existing else None,
-                       "existing_author": author.email if author else None}
-            if r.existing is None:
-                details["in_batch"] = True
-            log_event(db, actor=user, action=Actions.ENTRY_DUPLICATE, target=r.value, ip=ip,
-                      details=details)
-        elif r.status == "invalid":
-            log_event(db, actor=user, action=Actions.ENTRY_INVALID, target=r.raw, ip=ip,
-                      details={"raw": r.raw})
-        elif r.status == "denied":
-            log_event(db, actor=user, action=Actions.ENTRY_DENIED, target=r.value, ip=ip,
-                      details={"reason": r.message})
-    db.commit()
+    try:
+        for plan in plans:
+            r = plan.result
+            if r.status == "added":
+                entry = Entry(
+                    value=r.value, ip_version=plan.network.version, author_id=user.id,
+                    team_id=team_id, reason=reason, kind=kind,
+                    ttl_days=ttl_days if kind == "temp" else None, created_at=now,
+                    expires_at=expires_at if kind == "temp" else None,
+                )
+                if kind == "temp" and expires_at is None:
+                    entry.expires_at = now + timedelta(days=ttl_days)
+                if kind == "perm":
+                    entry.next_review_at = now + timedelta(days=settings.review_interval_days)
+                try:
+                    with db.begin_nested():
+                        db.add(entry)
+                        db.flush()
+                except IntegrityError:
+                    found = _active_entry(db, r.value)
+                    if found is None:
+                        raise  # pas une collision d'unicité : ne rien masquer
+                    existing = _snapshot(db, found)
+                    r.status, r.existing, r.warnings = "duplicate", existing, []
+                    r.message = _duplicate_message(existing)
+                else:
+                    added += 1
+                    log_event(db, actor=user, action=Actions.ENTRY_ADDED, target=r.value, ip=ip,
+                              details={"id": entry.id, "value": r.value, "kind": kind,
+                                       "expires_at": entry.expires_at.isoformat() if entry.expires_at else None,
+                                       "team": ctx.team_name,
+                                       "warnings": [w.code for w in r.warnings]})
+                    continue
+            if r.status == "duplicate":
+                details = {"existing_id": r.existing.id if r.existing else None,
+                           "existing_author": r.existing.author if r.existing else None}
+                if r.existing is None:
+                    details["in_batch"] = True
+                log_event(db, actor=user, action=Actions.ENTRY_DUPLICATE, target=r.value, ip=ip,
+                          details=details)
+            elif r.status == "invalid":
+                log_event(db, actor=user, action=Actions.ENTRY_INVALID, target=r.raw, ip=ip,
+                          details={"raw": r.raw})
+            elif r.status == "denied":
+                log_event(db, actor=user, action=Actions.ENTRY_DENIED, target=r.value, ip=ip,
+                          details={"reason": r.message})
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
     if added:
         exporter.reconcile(db, settings)
     return [p.result for p in plans]

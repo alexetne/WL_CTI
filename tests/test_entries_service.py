@@ -75,7 +75,7 @@ def test_concurrent_duplicate_is_reported_not_duplicated(db, setup, make_user, m
     team, user = setup
     other = make_user(role="Contributeur", teams=[team], email="x@example.com")
     _add(db, other, "10.10.1.1")
-    monkeypatch.setattr(svc, "_active_values", lambda db: [])  # la course : liste périmée
+    monkeypatch.setattr(svc, "_active_index", lambda db: {})  # la course : liste périmée
     res = _add(db, user, "10.10.1.1\n10.10.3.3")
     assert [r.status for r in res] == ["duplicate", "added"]
     assert db.query(Entry).filter_by(value="10.10.1.1", status="active").count() == 1
@@ -252,7 +252,7 @@ def test_rolled_back_savepoint_keeps_other_lines(db, setup, make_user, monkeypat
     team, user = setup
     other = make_user(role="Contributeur", teams=[team], email="o@example.com")
     _add(db, other, "10.10.1.2")
-    monkeypatch.setattr(svc, "_active_values", lambda db: [])
+    monkeypatch.setattr(svc, "_active_index", lambda db: {})
     res = _add(db, user, "10.10.1.1\n10.10.1.2\n10.10.1.3")
     assert [r.status for r in res] == ["added", "duplicate", "added"]
     assert {e.value for e in db.query(Entry).filter_by(status="active")} == {
@@ -378,3 +378,70 @@ def test_concurrent_adds_from_two_threads(db, setup):
     [t.join() for t in threads]
     assert errors == []
     assert db.query(Entry).filter_by(status="active").count() == 2
+
+
+# --- aperçu et ajout hors verrou d'écriture ---------------------------------
+
+def _paste(n, base="10.10"):
+    return "\n".join(f"{base}.{i // 250}.{i % 250 + 1}" for i in range(n))
+
+
+def test_plan_parses_outside_any_transaction(db, settings, setup, monkeypatch):
+    from app import db as dbmod
+    from app import netutil
+    from app.models import AppState
+    _, user = setup
+    seen = []
+    real = netutil.parse_batch
+
+    def spy(*a, **kw):
+        seen.append(db.in_transaction())
+        other = dbmod.SessionLocal()  # une autre session écrit pendant l'analyse
+        try:
+            other.add(AppState(key=f"probe{len(seen)}", value="1"))
+            other.commit()
+        finally:
+            other.close()
+        return real(*a, **kw)
+
+    monkeypatch.setattr(netutil, "parse_batch", spy)
+    svc.preview(db, user, "10.10.1.1", kind="temp", ttl_days=7)
+    _add(db, user, "10.10.1.2")
+    assert seen == [False, False]
+    assert not db.in_transaction()
+
+
+def test_large_plan_is_fast_and_uses_few_queries(db, settings, setup):
+    from sqlalchemy import event
+    from app import db as dbmod
+    _, user = setup
+    _add(db, user, _paste(1000))  # 1 000 existantes
+    statements = []
+
+    def count(*_):
+        statements.append(1)
+
+    event.listen(dbmod.engine, "before_cursor_execute", count)
+    try:
+        import time
+        t0 = time.perf_counter()
+        res = svc.preview(db, user, _paste(2000) + "\n10.10.0.0/16", kind="temp", ttl_days=7)
+        elapsed = time.perf_counter() - t0
+    finally:
+        event.remove(dbmod.engine, "before_cursor_execute", count)
+    assert len(res) == 2001
+    assert [r.status for r in res[:1000]] == ["duplicate"] * 1000
+    assert {r.status for r in res[1000:]} == {"added"}
+    covers = [w for w in res[-1].warnings if w.code == "COVERS"]
+    assert len(covers) == 2000
+    assert len(statements) <= 15  # nombre fixe de requêtes, pas une par ligne
+    assert elapsed < 3
+
+
+def test_too_many_lines_refused(db, setup):
+    _, user = setup
+    with pytest.raises(ValueError, match="Trop de lignes"):
+        svc.preview(db, user, _paste(svc.MAX_LINES + 1), kind="temp", ttl_days=7)
+    with pytest.raises(ValueError, match="Trop de lignes"):
+        _add(db, user, _paste(svc.MAX_LINES + 1))
+    assert db.query(Entry).count() == 0

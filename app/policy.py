@@ -124,31 +124,61 @@ def _deny(reason: str) -> Decision:
     return Decision(False, reason)
 
 
-def _covered(net: Network, scopes: list[Network]) -> bool:
-    """Le réseau est-il entièrement inclus dans l'union des périmètres ?"""
-    same = [s for s in scopes if s.version == net.version]
-    return any(net.subnet_of(c) for c in ipaddress.collapse_addresses(same))
+@dataclass(frozen=True)
+class AddRights:
+    """Tout ce que `check_add` lit en base pour un utilisateur, lu une seule fois : un ajout
+    en masse décide ensuite chaque ligne sans requête (et hors transaction)."""
+    perms: frozenset[str]
+    team_ids: tuple[int, ...]
+    scopes: tuple[Network, ...]
+    collapsed: dict[int, tuple[Network, ...]]
+    ttl_max: int | None
+    can_permanent: bool
 
 
-def check_add(user: User, net: Network, kind: str, ttl_days: int | None) -> Decision:
-    if not has(user, "entry.add"):
+def add_rights(user: User) -> AddRights:
+    perms = frozenset(permissions_of(user))
+    teams = _teams_of(user)
+    scopes = tuple(effective_scopes(user))
+    collapsed = {v: tuple(ipaddress.collapse_addresses([s for s in scopes if s.version == v]))
+                 for v in (4, 6)}
+    ttls = [v for v in [user.ttl_max_days, *(t.ttl_max_days for t in teams)] if v is not None]
+    can_perm = ("entry.add_permanent" in perms
+                and (bool(user.can_permanent) or any(t.can_permanent for t in teams)))
+    return AddRights(perms, tuple(sorted(t.id for t in teams)), scopes, collapsed,
+                     max(ttls) if ttls else None, can_perm)
+
+
+def decide_add(rights: AddRights, net: Network, kind: str, ttl_days: int | None) -> Decision:
+    """Même décision que `check_add`, sans accès base."""
+    if "entry.add" not in rights.perms:
         return _deny("Vous n'avez pas le droit d'ajouter des entrées.")
-    scopes = effective_scopes(user)
-    if not _covered(net, scopes):
-        listing = ", ".join(format_network(s) for s in scopes) if scopes else "aucun"
+    if not any(net.subnet_of(c) for c in rights.collapsed.get(net.version, ())):
+        listing = (", ".join(format_network(s) for s in rights.scopes)
+                   if rights.scopes else "aucun")
         return _deny(f"{format_network(net)} hors de vos périmètres ({listing})")
     if kind not in ("temp", "perm"):
         return _deny(f"Type d'entrée inconnu : {kind!r}.")
     if kind == "perm":
-        if not can_add_permanent(user):
+        if not rights.can_permanent:
             return _deny("Vous n'avez pas le droit d'ajouter une entrée permanente.")
         return Decision(True)
     if ttl_days is None or ttl_days < 1:
         return _deny("Durée invalide : au moins 1 jour est requis.")
-    ttl_max = effective_ttl_max(user)
-    if ttl_max is not None and ttl_days > ttl_max:
-        return _deny(f"Durée demandée supérieure à votre maximum ({ttl_max} jours).")
+    if rights.ttl_max is not None and ttl_days > rights.ttl_max:
+        return _deny(f"Durée demandée supérieure à votre maximum ({rights.ttl_max} jours).")
     return Decision(True)
+
+
+def check_add(user: User, net: Network, kind: str, ttl_days: int | None) -> Decision:
+    return decide_add(add_rights(user), net, kind, ttl_days)
+
+
+def can_use_team_with(rights: AddRights, team_id: int) -> bool:
+    """`can_use_team` à partir d'un instantané `add_rights`."""
+    if "entry.manage_all" in rights.perms:
+        return True
+    return "entry.add" in rights.perms and team_id in rights.team_ids
 
 
 @dataclass
