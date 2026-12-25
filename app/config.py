@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     smtp_port: int = 587
     smtp_user: str = ""
     smtp_password: str = ""
-    smtp_tls: bool = True
+    smtp_tls: str = "starttls"  # starttls | ssl | none
     mail_from: str = "wl-cti@localhost"
     # TTL, revues, avertissements
     expiry_notice_days: int = 3
@@ -54,6 +54,20 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     log_dir: Path = Path("./logs")
     scheduler_enabled: bool = True
+
+    @field_validator("smtp_tls", mode="before")
+    @classmethod
+    def _smtp_tls_mode(cls, v):
+        if isinstance(v, bool):
+            return "starttls" if v else "none"
+        v = str(v).strip().lower()
+        if v in ("true", "1", "yes", "on", ""):
+            return "starttls"
+        if v in ("false", "0", "no", "off"):
+            return "none"
+        if v not in ("starttls", "ssl", "none"):
+            raise ValueError("SMTP_TLS doit valoir starttls, ssl ou none")
+        return v
 
     @field_validator("feed_allowed_ips", "trusted_proxies", mode="before")
     @classmethod

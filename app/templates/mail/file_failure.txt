@@ -1,0 +1,8 @@
+[WL CTI] ALERTE : écriture du fichier pare-feu en échec
+Bonjour,
+
+Le fichier lu par le pare-feu n'a pas pu être écrit. Il n'est donc pas à jour.
+
+Erreur : {{ error }}
+
+Page État : {{ base_url }}/status

@@ -1,0 +1,7 @@
+[WL CTI] Votre compte a été créé
+Bonjour {{ name }},
+
+Un compte WL CTI a été créé pour {{ email }}.
+Votre mot de passe temporaire vous est communiqué séparément par l'administrateur. Il vous sera demandé de le changer à la première connexion.
+
+Connexion : {{ base_url }}/login

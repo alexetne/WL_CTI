@@ -1,0 +1,7 @@
+[WL CTI] ALERTE : écriture du fichier pare-feu bloquée
+Bonjour,
+
+Le fichier cible contient {{ extra_count }} entrée(s) absente(s) de la base. Par précaution, il n'a pas été écrasé.
+
+Un administrateur doit vérifier le dossier de sortie, puis confirmer l'écrasement depuis la page État :
+{{ base_url }}/status

@@ -222,6 +222,10 @@ def _active_admins(db: DbSession) -> list[User]:
             if _is_active(u) and required <= _role_permissions(db, u.role_id)]
 
 
+def active_admins(db: DbSession) -> list[User]:
+    return _active_admins(db)
+
+
 def _active_members_with(db: DbSession, team_ids: set[int], perm: str,
                          exclude_id: int | None = None) -> list[User]:
     if not team_ids:
