@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from app import config, db as dbmod
 from app.config import Settings
+from app.policy import seed_roles
 from app.models import Role, Scope, Team, TeamMember, User
 
 _seq = itertools.count(1)
@@ -64,6 +65,7 @@ def make_team(db):
 @pytest.fixture
 def make_user(db):
     def _make(role="Contributeur", teams=(), **attrs):
+        seed_roles(db)
         r = db.query(Role).filter_by(name=role).one_or_none()
         if r is None:
             r = Role(name=role)

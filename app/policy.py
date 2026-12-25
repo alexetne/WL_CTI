@@ -1,0 +1,200 @@
+"""Politique d'accès : seul endroit où se prennent les décisions RBAC + ABAC."""
+import ipaddress
+from dataclasses import dataclass
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session as DbSession, object_session
+
+from app.models import (AuditLog, Entry, Role, RolePermission, Scope, Team,
+                        TeamMember, User)
+from app.netutil import Network, format_network
+
+PERMISSIONS: tuple[str, ...] = (
+    "entry.read", "entry.add", "entry.add_permanent",
+    "entry.manage_own", "entry.manage_team", "entry.manage_all",
+    "review.entries", "review.users",
+    "log.read_own", "log.read_team", "log.read_all", "log.export",
+    "user.manage", "team.manage", "role.manage",
+    "system.status", "system.force_overwrite",
+)
+
+_LECTEUR = {"entry.read"}
+_CONTRIBUTEUR = _LECTEUR | {"entry.add", "entry.manage_own", "log.read_own"}
+_RESPONSABLE = _CONTRIBUTEUR | {
+    "entry.add_permanent", "entry.manage_team", "review.entries",
+    "review.users", "log.read_team",
+}
+_AUDITEUR = {"entry.read", "log.read_all", "log.export", "system.status"}
+
+DEFAULT_ROLES: dict[str, set[str]] = {
+    "Lecteur": _LECTEUR,
+    "Contributeur": _CONTRIBUTEUR,
+    "Responsable": _RESPONSABLE,
+    "Auditeur": _AUDITEUR,
+    "Admin": set(PERMISSIONS),
+}
+ADMIN_ROLE = "Admin"
+
+
+def seed_roles(db: DbSession) -> None:
+    """Crée les rôles par défaut manquants ; ne touche jamais à un rôle existant."""
+    for name, perms in DEFAULT_ROLES.items():
+        if db.execute(select(Role).filter_by(name=name)).scalar_one_or_none():
+            continue
+        role = Role(name=name, locked=(name == ADMIN_ROLE))
+        db.add(role)
+        db.flush()
+        for p in sorted(perms):
+            db.add(RolePermission(role_id=role.id, permission=p))
+    db.commit()
+
+
+def _db(user: User) -> DbSession:
+    session = object_session(user)
+    if session is None:
+        raise RuntimeError("utilisateur détaché de toute session")
+    return session
+
+
+def _is_active(user: User) -> bool:
+    return user.state == "active"
+
+
+def _role_permissions(db: DbSession, role_id: int) -> set[str]:
+    return set(db.scalars(
+        select(RolePermission.permission).where(RolePermission.role_id == role_id)))
+
+
+def permissions_of(user: User) -> set[str]:
+    if not _is_active(user):
+        return set()
+    return _role_permissions(_db(user), user.role_id)
+
+
+def has(user: User, perm: str) -> bool:
+    return perm in permissions_of(user)
+
+
+def _teams_of(user: User) -> list[Team]:
+    return list(_db(user).scalars(
+        select(Team).join(TeamMember, TeamMember.team_id == Team.id)
+        .where(TeamMember.user_id == user.id)))
+
+
+def effective_scopes(user: User) -> list[Network]:
+    team_ids = [t.id for t in _teams_of(user)]
+    cond = Scope.user_id == user.id
+    if team_ids:
+        cond = cond | Scope.team_id.in_(team_ids)
+    nets: list[Network] = []
+    for cidr in _db(user).scalars(select(Scope.cidr).where(cond).order_by(Scope.id)):
+        net = ipaddress.ip_network(cidr, strict=False)
+        if net not in nets:
+            nets.append(net)
+    return nets
+
+
+def effective_ttl_max(user: User) -> int | None:
+    values = [v for v in [user.ttl_max_days, *(t.ttl_max_days for t in _teams_of(user))]
+              if v is not None]
+    return max(values) if values else None
+
+
+def can_add_permanent(user: User) -> bool:
+    if not has(user, "entry.add_permanent"):
+        return False
+    return bool(user.can_permanent) or any(t.can_permanent for t in _teams_of(user))
+
+
+@dataclass
+class Decision:
+    allowed: bool
+    reason: str = ""
+
+
+def _deny(reason: str) -> Decision:
+    return Decision(False, reason)
+
+
+def check_add(user: User, net: Network, kind: str, ttl_days: int | None) -> Decision:
+    if not has(user, "entry.add"):
+        return _deny("Vous n'avez pas le droit d'ajouter des entrées.")
+    scopes = effective_scopes(user)
+    if not any(s.version == net.version and net.subnet_of(s) for s in scopes):
+        listing = ", ".join(str(s) for s in scopes) if scopes else "aucun"
+        return _deny(f"{format_network(net)} hors de vos périmètres ({listing})")
+    if kind == "perm":
+        if not can_add_permanent(user):
+            return _deny("Vous n'avez pas le droit d'ajouter une entrée permanente.")
+        return Decision(True)
+    ttl_max = effective_ttl_max(user)
+    if ttl_max is not None and (ttl_days is None or ttl_days > ttl_max):
+        return _deny(f"Durée demandée supérieure à votre maximum ({ttl_max} jours).")
+    return Decision(True)
+
+
+def can_manage_entry(user: User, entry: Entry) -> bool:
+    if has(user, "entry.manage_all"):
+        return True
+    if (has(user, "entry.manage_team") and entry.team_id is not None
+            and entry.team_id in {t.id for t in _teams_of(user)}):
+        return True
+    return has(user, "entry.manage_own") and entry.author_id == user.id
+
+
+def can_review_user(reviewer: User, target: User) -> bool:
+    if reviewer.id == target.id or not _is_active(reviewer):
+        return False
+    if has(reviewer, "user.manage"):
+        return True
+    if has(reviewer, "review.users"):
+        mine = {t.id for t in _teams_of(reviewer)}
+        return bool(mine & {t.id for t in _teams_of(target)})
+    return False
+
+
+def can_read_log(user: User, log: AuditLog, team_user_ids: set[int]) -> bool:
+    if has(user, "log.read_all"):
+        return True
+    if has(user, "log.read_team") and log.actor_id is not None and log.actor_id in team_user_ids:
+        return True
+    return has(user, "log.read_own") and log.actor_id == user.id
+
+
+def _active_admins(db: DbSession) -> list[User]:
+    admin_role = db.execute(select(Role).filter_by(name=ADMIN_ROLE)).scalar_one_or_none()
+    if admin_role is None:
+        return []
+    required = _role_permissions(db, admin_role.id)
+    if not required:
+        return []
+    return [u for u in db.scalars(select(User).where(User.state == "active").order_by(User.id))
+            if required <= _role_permissions(db, u.role_id)]
+
+
+def _active_members_with(db: DbSession, team_ids: set[int], perm: str,
+                         exclude_id: int | None = None) -> list[User]:
+    if not team_ids:
+        return []
+    users = db.scalars(
+        select(User).join(TeamMember, TeamMember.user_id == User.id)
+        .where(TeamMember.team_id.in_(team_ids), User.state == "active")
+        .distinct().order_by(User.id))
+    return [u for u in users
+            if u.id != exclude_id and perm in _role_permissions(db, u.role_id)]
+
+
+def entry_responsibles(db: DbSession, entry: Entry) -> list[User]:
+    team_ids = {entry.team_id} if entry.team_id is not None else set()
+    return _active_members_with(db, team_ids, "review.entries") or _active_admins(db)
+
+
+def user_reviewers(db: DbSession, user: User) -> list[User]:
+    team_ids = {t.id for t in _teams_of(user)}
+    return (_active_members_with(db, team_ids, "review.users", exclude_id=user.id)
+            or [a for a in _active_admins(db) if a.id != user.id])
+
+
+def is_last_active_admin(db: DbSession, user: User) -> bool:
+    admins = _active_admins(db)
+    return any(a.id == user.id for a in admins) and len(admins) == 1
