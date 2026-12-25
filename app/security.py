@@ -6,6 +6,9 @@ from datetime import timedelta
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 
+from sqlalchemy import update
+
+from app.config import Settings, get_settings
 from app.models import PasswordHistory, ResetToken, Session, User
 from app.timeutil import utcnow
 
@@ -27,7 +30,7 @@ def _recent_hashes(db, user: User, settings) -> list[str]:
     """Hash courant + historique : les `password_history` derniers mots de passe."""
     n = settings.password_history
     if n <= 0:
-        return []
+        return [user.password_hash] if user.password_hash else []
     rows = (db.query(PasswordHistory).filter_by(user_id=user.id)
             .order_by(PasswordHistory.id.desc()).limit(n).all())
     hashes = [r.hash for r in rows]
@@ -51,9 +54,10 @@ def check_password_policy(db, user: User | None, pw: str, settings) -> list[str]
     return errors
 
 
-def set_password(db, user: User, pw: str, *, must_change: bool) -> None:
-    from app.config import get_settings
-    keep = max(get_settings().password_history, 1)
+def set_password(db, user: User, pw: str, *, must_change: bool,
+                 settings: Settings | None = None,
+                 keep_session_id: str | None = None) -> None:
+    keep = max((settings or get_settings()).password_history, 1)
     h = hash_password(pw)
     now = utcnow()
     user.password_hash = h
@@ -65,7 +69,10 @@ def set_password(db, user: User, pw: str, *, must_change: bool) -> None:
            .order_by(PasswordHistory.id.desc()).offset(keep).all())
     for r in old:
         db.delete(r)
-    db.query(Session).filter_by(user_id=user.id, revoked=False).update({"revoked": True})
+    q = db.query(Session).filter(Session.user_id == user.id, Session.revoked.is_(False))
+    if keep_session_id is not None:
+        q = q.filter(Session.id != keep_session_id)
+    q.update({"revoked": True}, synchronize_session=False)
     db.flush()
 
 
@@ -83,20 +90,27 @@ def _sha256(s: str) -> str:
 
 
 def create_reset_token(db, user: User, settings) -> str:
+    now = utcnow()
+    db.query(ResetToken).filter(ResetToken.user_id == user.id,
+                                ResetToken.used_at.is_(None)).update(
+        {"used_at": now}, synchronize_session=False)
     token = secrets.token_urlsafe(32)
     db.add(ResetToken(token_hash=_sha256(token), user_id=user.id,
-                      expires_at=utcnow() + timedelta(minutes=settings.reset_token_minutes)))
+                      expires_at=now + timedelta(minutes=settings.reset_token_minutes)))
     db.flush()
     return token
 
 
 def consume_reset_token(db, token: str) -> User | None:
-    row = db.get(ResetToken, _sha256(token))
+    th = _sha256(token)
     now = utcnow()
-    if row is None or row.used_at is not None or row.expires_at <= now:
+    res = db.execute(update(ResetToken).where(
+        ResetToken.token_hash == th, ResetToken.used_at.is_(None),
+        ResetToken.expires_at > now).values(used_at=now))
+    if res.rowcount != 1:
         return None
-    row.used_at = now
-    db.flush()
+    row = db.get(ResetToken, th)
+    db.refresh(row)
     return db.get(User, row.user_id)
 
 

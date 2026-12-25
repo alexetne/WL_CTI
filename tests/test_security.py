@@ -90,3 +90,40 @@ def test_password_expiry_enabled(settings, make_user):
     assert password_expired(make_user(password_changed_at=None), s) is True
     assert password_expired(make_user(password_changed_at=utcnow() - timedelta(days=91)), s) is True
     assert password_expired(make_user(password_changed_at=utcnow() - timedelta(days=10)), s) is False
+
+
+def test_set_password_keeps_given_session(db, make_user):
+    u = make_user()
+    for sid in ("a", "b"):
+        db.add(Session(id=sid, user_id=u.id, csrf_token="c"))
+    db.commit()
+    set_password(db, u, "new-password-123", must_change=False, keep_session_id="a")
+    db.commit()
+    assert {s.id: s.revoked for s in db.query(Session)} == {"a": False, "b": True}
+
+
+def test_new_reset_token_invalidates_older(db, settings, make_user):
+    u = make_user()
+    t1 = create_reset_token(db, u, settings)
+    t2 = create_reset_token(db, u, settings)
+    db.commit()
+    assert consume_reset_token(db, t1) is None
+    assert consume_reset_token(db, t2).id == u.id
+
+
+def test_current_password_refused_with_history_zero(db, settings, make_user):
+    s = settings.model_copy(update={"password_history": 0})
+    u = make_user()
+    set_password(db, u, "current-password-1", must_change=False, settings=s)
+    db.commit()
+    assert check_password_policy(db, u, "current-password-1", s)
+    assert check_password_policy(db, u, "other-password-12", s) == []
+
+
+def test_history_pruned(db, settings, make_user):
+    from app.models import PasswordHistory
+    u = make_user()
+    for i in range(8):
+        set_password(db, u, f"password-number-{i}", must_change=False, settings=settings)
+    db.commit()
+    assert db.query(PasswordHistory).filter_by(user_id=u.id).count() == settings.password_history
