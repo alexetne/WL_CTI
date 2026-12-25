@@ -1,6 +1,7 @@
 """Service des comptes, équipes, rôles et cycle de vie (suspensions, revues, démarrage)."""
 import functools
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -55,17 +56,36 @@ def _next_review(settings: Settings) -> datetime:
     return utcnow() + timedelta(days=settings.user_review_interval_days)
 
 
+class LastAdminError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class UserReviewDue:
+    user_id: int
+    email: str
+    name: str
+    reviewer_emails: tuple[str, ...]
+
+
 def _protect_last_admin(db: DbSession, user: User, what: str) -> None:
     """Règle unique : le dernier compte admin d'état « active » (même expiré) est intouchable."""
     if policy.is_last_admin_account(db, user):
-        raise ValueError(f"Impossible de {what} le dernier administrateur actif.")
+        raise LastAdminError(f"Impossible de {what} le dernier administrateur actif.")
 
 
 def _tx(fn):
     """Aucune transaction ouverte à la sortie : rollback sur erreur et sur sortie sans commit
-    (BEGIN IMMEDIATE : toute lecture prend le verrou d'écriture)."""
+    (BEGIN IMMEDIATE : toute lecture prend le verrou d'écriture).
+
+    Une fonction de service est une unité de travail : _tx ne doit jamais s'exécuter dans un
+    autre _tx ni dans un savepoint, et refuse un travail en attente de l'appelant (qui doit
+    commiter le sien avant l'appel)."""
     @functools.wraps(fn)
     def wrapper(db, *args, **kwargs):
+        assert db.get_nested_transaction() is None, "service appelé dans un savepoint"
+        if db.new or db.dirty or db.deleted:
+            raise RuntimeError("travail en attente avant appel de service")
         try:
             result = fn(db, *args, **kwargs)
         except BaseException:
@@ -236,8 +256,6 @@ def reactivate(db: DbSession, actor: User, user: User, ip: str | None = None,
     if valid_until is not None:
         if valid_until <= now:
             raise ValueError("La nouvelle fin de validité doit être dans le futur.")
-        if policy.is_last_admin_account(db, user):
-            raise ValueError("Impossible de limiter la validité du dernier administrateur actif.")
     elif user.valid_until is not None and user.valid_until <= now:
         raise ValueError("La fin de validité du compte est dépassée : indiquez une nouvelle date.")
     before = {"state": user.state, "suspension_reason": user.suspension_reason,
@@ -322,6 +340,8 @@ def create_team(db: DbSession, actor: User, *, name: str, ttl_max_days: int | No
 def update_team(db: DbSession, actor: User, team: Team, *, ip: str | None = None,
                 **fields) -> Team:
     _require(actor, "team.manage", "gérer les équipes")
+    if not policy.can_update_team(actor, team, fields):
+        raise PermissionError("Vous ne pouvez pas élargir les droits de votre propre équipe.")
     _check_ttl(fields.get("ttl_max_days"))
     if "name" in fields:
         fields["name"] = fields["name"].strip()
@@ -506,11 +526,15 @@ def review_user(db: DbSession, reviewer: User, user: User, *, keep: bool,
 # --------------------------------------------------------------------- jobs
 
 @_tx
-def users_review_due(db: DbSession) -> list[User]:
+def users_review_due(db: DbSession) -> list[UserReviewDue]:
+    """Instantanés (aucun objet ORM ne sort) ; la transaction est fermée au retour."""
     now = utcnow()
-    return list(db.scalars(
+    users = db.scalars(
         select(User).where(User.state == "active", User.next_review_at.is_not(None),
-                           User.next_review_at <= now).order_by(User.id)))
+                           User.next_review_at <= now).order_by(User.id)).all()
+    return [UserReviewDue(u.id, u.email, u.name,
+                          tuple(r.email for r in policy.user_reviewers(db, u)))
+            for u in users]
 
 
 def _auto_suspend(db: DbSession, users: list[User], reason: str) -> int:
@@ -521,7 +545,7 @@ def _auto_suspend(db: DbSession, users: list[User], reason: str) -> int:
             with db.begin_nested():
                 _suspend(db, None, user, reason, None)
             count += 1
-        except ValueError:
+        except LastAdminError:
             logger.info("suspension automatique ignorée pour %s (dernier administrateur)",
                         user.email)
         except Exception:

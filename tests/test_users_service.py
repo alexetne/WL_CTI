@@ -166,7 +166,7 @@ def test_overdue_review_suspends(db, settings, make_user):
     sess_user = make_user(next_review_at=now - timedelta(days=30))
     ok = make_user(next_review_at=now + timedelta(days=5))
     _session(db, sess_user)
-    assert {u.id for u in svc.users_review_due(db)} == {due.id, late.id, sess_user.id}
+    assert {u.user_id for u in svc.users_review_due(db)} == {due.id, late.id, sess_user.id}
     assert svc.suspend_overdue_reviews(db, settings) == 2
     from app import db as dbmod
     with dbmod.SessionLocal() as fresh:  # le commit a bien eu lieu
@@ -467,3 +467,77 @@ def test_bootstrap_active_user_logs_role_changed_and_forces_change(db, settings,
     assert security.verify_password(u.password_hash, "UnMotDePasseSolide123")
     _last(db, Actions.USER_ROLE_CHANGED)
     assert db.query(AuditLog).filter_by(action=Actions.USER_REACTIVATED).count() == 0
+
+
+# ---------------------------------------------------------------- fix round 2
+
+def test_user_manage_reviewer_cannot_touch_admin(db, admin, make_user):
+    svc.create_role(db, admin, "GestUsers", ["entry.read", "user.manage"])
+    mgr = make_user("GestUsers")
+    with pytest.raises(PermissionError):
+        svc.review_user(db, mgr, admin, keep=False)
+    with pytest.raises(PermissionError):
+        svc.review_user(db, mgr, admin, keep=True)
+    assert admin.state == "active"
+    low = make_user("Lecteur")
+    svc.review_user(db, mgr, low, keep=True)  # plus bas : autorisé
+
+
+def test_update_role_cannot_strip_more_privileged_role(db, admin, make_user):
+    big = svc.create_role(db, admin, "Gros", list(policy.PERMISSIONS))
+    svc.create_role(db, admin, "GestRoles", ["entry.read", "role.manage"])
+    holder = make_user("GestRoles")
+    with pytest.raises(PermissionError):
+        svc.update_role(db, holder, big, perms=["entry.read"])
+    assert len(policy._role_permissions(db, big.id)) == len(policy.PERMISSIONS)
+
+
+def test_team_manage_member_cannot_widen_own_team(db, admin, make_user, make_team):
+    svc.create_role(db, admin, "GestEquipes", ["entry.read", "team.manage"])
+    holder = make_user("GestEquipes")
+    own = make_team(ttl_max_days=5)
+    other = make_team(ttl_max_days=5)
+    svc.add_member(db, admin, own, holder)
+    with pytest.raises(PermissionError):
+        svc.update_team(db, holder, own, can_permanent=True)
+    with pytest.raises(PermissionError):
+        svc.update_team(db, holder, own, ttl_max_days=30)
+    svc.update_team(db, holder, own, ttl_max_days=2)  # restreindre reste permis
+    svc.update_team(db, holder, other, can_permanent=True)
+    svc.update_team(db, admin, own, can_permanent=True)
+
+
+def test_service_refuses_pending_caller_work(db, admin, make_user):
+    u = make_user()
+    u.name = "modifié par l'appelant"
+    with pytest.raises(RuntimeError, match="travail en attente"):
+        svc.update_user(db, admin, u, name="x")
+    db.rollback()
+
+
+def test_holds_all_permissions_follows_admin_role_in_db(db, admin, make_user):
+    svc.create_role(db, admin, "Presque", [p for p in policy.PERMISSIONS if p != "system.status"])
+    u = make_user("Presque")
+    assert not policy.holds_all_permissions(u)
+    db.query(RolePermission).filter_by(role_id=_role(db, "Admin").id,
+                                       permission="system.status").delete()
+    db.commit()
+    assert policy.holds_all_permissions(u)
+
+
+def test_users_review_due_returns_snapshots(db, make_user, make_team):
+    t = make_team()
+    resp = make_user("Responsable", teams=[t])
+    member = make_user("Contributeur", teams=[t], next_review_at=utcnow() - timedelta(days=1))
+    expected = svc.UserReviewDue(member.id, member.email, member.name, (resp.email,))
+    out = svc.users_review_due(db)
+    assert not db.in_transaction()
+    assert out == [expected]
+
+
+def test_job_logs_only_last_admin_as_skip(db, settings, make_user, caplog):
+    a = make_user("Admin", created_at=utcnow() - timedelta(days=500))
+    with caplog.at_level(logging.INFO, logger="app.users"):
+        assert svc.suspend_inactive(db, settings) == 0
+    assert "dernier administrateur" in caplog.text and a.state == "active"
+    assert issubclass(svc.LastAdminError, ValueError)

@@ -180,7 +180,8 @@ def can_review_user(reviewer: User, target: User) -> bool:
     if reviewer.id == target.id or not _is_active(reviewer):
         return False
     if has(reviewer, "user.manage"):
-        return True
+        # hiérarchie : pas de revue d'un compte plus privilégié
+        return _role_permissions(_db(target), target.role_id) <= permissions_of(reviewer)
     if has(reviewer, "review.users"):
         mine = {t.id for t in _teams_of(reviewer)}
         if not mine & {t.id for t in _teams_of(target)}:
@@ -266,7 +267,12 @@ def role_is_admin(db: DbSession, role_id: int) -> bool:
 # --- administration des comptes, rôles et équipes (hiérarchie, pas d'auto-administration)
 
 def holds_all_permissions(user: User) -> bool:
-    return set(PERMISSIONS) <= permissions_of(user)
+    """Porte-t-il toutes les permissions du rôle Admin (lues en base, pas la constante) ?"""
+    db = _db(user)
+    admin_role = db.execute(select(Role).filter_by(name=ADMIN_ROLE)).scalar_one_or_none()
+    if admin_role is None:
+        return False
+    return _role_permissions(db, admin_role.id) <= permissions_of(user)
 
 
 def can_administer_user(actor: User, target: User) -> bool:
@@ -290,8 +296,11 @@ def can_assign_role(actor: User, role_id: int) -> bool:
 
 def can_define_role(actor: User, role: Role | None, perms: set[str]) -> bool:
     """role.manage, permissions ⊆ siennes, et pas d'édition de son propre rôle (sauf tout-puissant)."""
-    if not has(actor, "role.manage") or not perms <= permissions_of(actor):
+    mine = permissions_of(actor)
+    if not has(actor, "role.manage") or not perms <= mine:
         return False
+    if role is not None and not _role_permissions(_db(actor), role.id) <= mine:
+        return False  # on ne touche pas à un rôle plus privilégié que soi
     if role is not None and role.id == actor.role_id:
         return holds_all_permissions(actor)
     return True
@@ -305,6 +314,21 @@ def can_grant_to_self(actor: User, *, user_id: int | None = None,
     if user_id == actor.id:
         return False
     return team_id is None or team_id not in team_ids_of(actor)
+
+
+def can_update_team(actor: User, team: Team, changes: dict) -> bool:
+    """team.manage ; un membre de l'équipe ne peut pas élargir les droits de sa propre équipe."""
+    if not has(actor, "team.manage"):
+        return False
+    if holds_all_permissions(actor) or team.id not in team_ids_of(actor):
+        return True
+    if "can_permanent" in changes and changes["can_permanent"] and not team.can_permanent:
+        return False
+    if "ttl_max_days" in changes:
+        old, new = team.ttl_max_days, changes["ttl_max_days"]
+        if old is not None and (new is None or new > old):
+            return False
+    return True
 
 
 def is_last_admin_account(db: DbSession, user: User) -> bool:
