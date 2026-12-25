@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session as DbSession, object_session
 from app.models import (AuditLog, Entry, Role, RolePermission, Scope, Team,
                         TeamMember, User)
 from app.netutil import Network, format_network
+from app.timeutil import utcnow
 
 PERMISSIONS: tuple[str, ...] = (
     "entry.read", "entry.add", "entry.add_permanent",
@@ -37,7 +38,9 @@ ADMIN_ROLE = "Admin"
 
 
 def seed_roles(db: DbSession) -> None:
-    """Crée les rôles par défaut manquants ; ne touche jamais à un rôle existant."""
+    """Crée les rôles par défaut manquants ; ne touche jamais à un rôle existant.
+
+    Flush seulement : l'appelant commite."""
     for name, perms in DEFAULT_ROLES.items():
         if db.execute(select(Role).filter_by(name=name)).scalar_one_or_none():
             continue
@@ -46,7 +49,7 @@ def seed_roles(db: DbSession) -> None:
         db.flush()
         for p in sorted(perms):
             db.add(RolePermission(role_id=role.id, permission=p))
-    db.commit()
+    db.flush()
 
 
 def _db(user: User) -> DbSession:
@@ -57,7 +60,9 @@ def _db(user: User) -> DbSession:
 
 
 def _is_active(user: User) -> bool:
-    return user.state == "active"
+    if user.state != "active":
+        return False
+    return user.valid_until is None or user.valid_until > utcnow()
 
 
 def _role_permissions(db: DbSession, role_id: int) -> set[str]:
@@ -116,19 +121,29 @@ def _deny(reason: str) -> Decision:
     return Decision(False, reason)
 
 
+def _covered(net: Network, scopes: list[Network]) -> bool:
+    """Le réseau est-il entièrement inclus dans l'union des périmètres ?"""
+    same = [s for s in scopes if s.version == net.version]
+    return any(net.subnet_of(c) for c in ipaddress.collapse_addresses(same))
+
+
 def check_add(user: User, net: Network, kind: str, ttl_days: int | None) -> Decision:
     if not has(user, "entry.add"):
         return _deny("Vous n'avez pas le droit d'ajouter des entrées.")
     scopes = effective_scopes(user)
-    if not any(s.version == net.version and net.subnet_of(s) for s in scopes):
-        listing = ", ".join(str(s) for s in scopes) if scopes else "aucun"
+    if not _covered(net, scopes):
+        listing = ", ".join(format_network(s) for s in scopes) if scopes else "aucun"
         return _deny(f"{format_network(net)} hors de vos périmètres ({listing})")
+    if kind not in ("temp", "perm"):
+        return _deny(f"Type d'entrée inconnu : {kind!r}.")
     if kind == "perm":
         if not can_add_permanent(user):
             return _deny("Vous n'avez pas le droit d'ajouter une entrée permanente.")
         return Decision(True)
+    if ttl_days is None or ttl_days < 1:
+        return _deny("Durée invalide : au moins 1 jour est requis.")
     ttl_max = effective_ttl_max(user)
-    if ttl_max is not None and (ttl_days is None or ttl_days > ttl_max):
+    if ttl_max is not None and ttl_days > ttl_max:
         return _deny(f"Durée demandée supérieure à votre maximum ({ttl_max} jours).")
     return Decision(True)
 
@@ -149,15 +164,30 @@ def can_review_user(reviewer: User, target: User) -> bool:
         return True
     if has(reviewer, "review.users"):
         mine = {t.id for t in _teams_of(reviewer)}
-        return bool(mine & {t.id for t in _teams_of(target)})
+        if not mine & {t.id for t in _teams_of(target)}:
+            return False
+        # hiérarchie : pas de revue d'un compte plus privilégié
+        return _role_permissions(_db(target), target.role_id) <= permissions_of(reviewer)
     return False
 
 
-def can_read_log(user: User, log: AuditLog, team_user_ids: set[int]) -> bool:
+def team_user_ids(user: User) -> set[int]:
+    """Ids des utilisateurs partageant une équipe avec `user` (lui inclus)."""
+    ids = {user.id}
+    team_ids = [t.id for t in _teams_of(user)]
+    if team_ids:
+        ids.update(_db(user).scalars(
+            select(TeamMember.user_id).where(TeamMember.team_id.in_(team_ids))))
+    return ids
+
+
+def can_read_log(user: User, log: AuditLog, team_user_ids_: set[int] | None = None) -> bool:
     if has(user, "log.read_all"):
         return True
-    if has(user, "log.read_team") and log.actor_id is not None and log.actor_id in team_user_ids:
-        return True
+    if has(user, "log.read_team") and log.actor_id is not None:
+        ids = team_user_ids_ if team_user_ids_ is not None else team_user_ids(user)
+        if log.actor_id in ids:
+            return True
     return has(user, "log.read_own") and log.actor_id == user.id
 
 
@@ -191,7 +221,9 @@ def entry_responsibles(db: DbSession, entry: Entry) -> list[User]:
 
 def user_reviewers(db: DbSession, user: User) -> list[User]:
     team_ids = {t.id for t in _teams_of(user)}
-    return (_active_members_with(db, team_ids, "review.users", exclude_id=user.id)
+    candidates = [c for c in _active_members_with(db, team_ids, "review.users", exclude_id=user.id)
+                  if can_review_user(c, user)]
+    return (candidates
             or [a for a in _active_admins(db) if a.id != user.id])
 
 

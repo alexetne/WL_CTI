@@ -153,3 +153,102 @@ def test_user_reviewers_and_last_admin(db, make_user, make_team):
     second.state = "suspended"
     db.commit()
     assert is_last_active_admin(db, admin)
+
+
+# ---- Fix round 1 ----
+import pytest
+from datetime import timedelta
+from app.timeutil import utcnow
+
+
+def test_scope_union_covers_adjacent_blocks(make_user, make_team):
+    u = make_user(teams=[make_team(scopes=["10.20.0.0/16", "10.21.0.0/16"])])
+    assert check_add(u, net("10.20.0.0/15"), "temp", 1).allowed
+    assert not check_add(u, net("10.20.0.0/14"), "temp", 1).allowed
+
+
+def test_denial_lists_scopes_formatted(make_user, make_team):
+    u = make_user(teams=[make_team(scopes=["10.1.1.1/32"])])
+    d = check_add(u, net("10.9.9.9/32"), "temp", 1)
+    assert "(10.1.1.1)" in d.reason and "/32" not in d.reason
+
+
+def test_invalid_kind_and_ttl_refused(make_user, make_team):
+    u = make_user(teams=[make_team(scopes=["10.0.0.0/8"])])
+    n = net("10.1.1.1/32")
+    assert not check_add(u, n, "forever", 1).allowed
+    assert not check_add(u, n, "temp", None).allowed
+    assert not check_add(u, n, "temp", 0).allowed
+    assert not check_add(u, n, "temp", -3).allowed
+
+
+def test_ttl_mixed_null(make_user, make_team):
+    u = make_user(teams=[make_team(scopes=["10.0.0.0/8"])], ttl_max_days=7)
+    assert check_add(u, net("10.1.1.1/32"), "temp", 7).allowed
+    assert not check_add(u, net("10.1.1.1/32"), "temp", 8).allowed
+
+
+def test_all_scope_and_ipv6(make_user, make_team):
+    u = make_user(teams=[make_team(scopes=["0.0.0.0/0"])])
+    assert check_add(u, net("203.0.113.9/32"), "temp", 1).allowed
+    assert not check_add(u, net("2001:db8::1/128"), "temp", 1).allowed
+    v6 = make_user(teams=[make_team(scopes=["2001:db8::/32"])])
+    assert check_add(v6, net("2001:db8:1::/48"), "temp", 1).allowed
+    assert not check_add(v6, net("10.0.0.1/32"), "temp", 1).allowed
+
+
+def test_person_false_team_true_permanent(make_user, make_team):
+    t = make_team(scopes=["10.0.0.0/8"], can_permanent=True)
+    u = make_user("Responsable", teams=[t], can_permanent=False)
+    assert check_add(u, net("10.1.1.1/32"), "perm", None).allowed
+
+
+def test_entry_responsibles_no_team(db, make_user):
+    admin = make_user("Admin")
+    e = Entry(value="10.1.1.1", ip_version=4, author_id=admin.id, team_id=None,
+              reason="x", kind="temp")
+    assert entry_responsibles(db, e) == [admin]
+
+
+def test_detached_user_raises(db, make_user):
+    u = make_user()
+    db.expunge(u)
+    with pytest.raises(RuntimeError):
+        policy.permissions_of(u)
+
+
+def test_team_user_ids_and_can_read_log_default(make_user, make_team):
+    t = make_team()
+    r = make_user("Responsable", teams=[t])
+    m = make_user("Contributeur", teams=[t])
+    o = make_user("Contributeur")
+    assert policy.team_user_ids(r) == {r.id, m.id}
+    assert policy.can_read_log(r, AuditLog(actor_id=m.id, actor_label="x", action="a"))
+    assert not policy.can_read_log(r, AuditLog(actor_id=o.id, actor_label="x", action="a"))
+
+
+def test_review_hierarchy(db, make_user, make_team):
+    t = make_team()
+    r = make_user("Responsable", teams=[t])
+    adm = make_user("Admin", teams=[t])
+    r2 = make_user("Responsable", teams=[t])
+    m = make_user("Contributeur", teams=[t])
+    assert not can_review_user(r, adm)
+    assert can_review_user(r, r2) and can_review_user(r, m)
+    assert can_review_user(adm, r)
+    assert {x.id for x in user_reviewers(db, m)} == {r.id, adm.id, r2.id}
+    assert r not in user_reviewers(db, adm)
+    assert all(can_review_user(x, adm) for x in user_reviewers(db, adm))
+
+
+def test_seed_roles_does_not_commit(db):
+    seed_roles(db)
+    db.rollback()
+    assert db.query(Role).count() == 0
+
+
+def test_expired_validity_is_inactive(db, make_user):
+    u = make_user("Admin", valid_until=utcnow() - timedelta(seconds=1))
+    assert policy.permissions_of(u) == set()
+    ok = make_user("Admin", valid_until=utcnow() + timedelta(days=1))
+    assert policy.has(ok, "user.manage")
