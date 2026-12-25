@@ -42,6 +42,7 @@ class User(Base):
     last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    reactivated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     @validates("email")
     def _lower_email(self, _key, value: str) -> str:

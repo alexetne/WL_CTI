@@ -261,3 +261,58 @@ def role_is_admin(db: DbSession, role_id: int) -> bool:
     if admin_role is None:
         return False
     return _role_permissions(db, admin_role.id) <= _role_permissions(db, role_id)
+
+
+# --- administration des comptes, rôles et équipes (hiérarchie, pas d'auto-administration)
+
+def holds_all_permissions(user: User) -> bool:
+    return set(PERMISSIONS) <= permissions_of(user)
+
+
+def can_administer_user(actor: User, target: User) -> bool:
+    """user.manage, jamais sur soi-même, jamais sur un compte plus privilégié."""
+    if actor.id == target.id or not has(actor, "user.manage"):
+        return False
+    return _role_permissions(_db(target), target.role_id) <= permissions_of(actor)
+
+
+def can_reactivate_user(actor: User, target: User) -> bool:
+    """Un compte « désactivé » (définitif) n'est réactivable que par un admin."""
+    if not can_administer_user(actor, target):
+        return False
+    return target.state != "disabled" or holds_all_permissions(actor)
+
+
+def can_assign_role(actor: User, role_id: int) -> bool:
+    """On ne peut attribuer qu'un rôle dont les permissions sont incluses dans les siennes."""
+    return _role_permissions(_db(actor), role_id) <= permissions_of(actor)
+
+
+def can_define_role(actor: User, role: Role | None, perms: set[str]) -> bool:
+    """role.manage, permissions ⊆ siennes, et pas d'édition de son propre rôle (sauf tout-puissant)."""
+    if not has(actor, "role.manage") or not perms <= permissions_of(actor):
+        return False
+    if role is not None and role.id == actor.role_id:
+        return holds_all_permissions(actor)
+    return True
+
+
+def can_grant_to_self(actor: User, *, user_id: int | None = None,
+                      team_id: int | None = None) -> bool:
+    """team.manage : pas d'auto-ajout à une équipe ni de périmètre pour soi, sauf tout-puissant."""
+    if holds_all_permissions(actor):
+        return True
+    if user_id == actor.id:
+        return False
+    return team_id is None or team_id not in team_ids_of(actor)
+
+
+def is_last_admin_account(db: DbSession, user: User) -> bool:
+    """Dernier compte d'état « active » portant les permissions Admin (même expiré)."""
+    admin_role = db.execute(select(Role).filter_by(name=ADMIN_ROLE)).scalar_one_or_none()
+    if admin_role is None:
+        return False
+    required = _role_permissions(db, admin_role.id)
+    holders = [u.id for u in db.scalars(select(User).where(User.state == "active"))
+               if required and required <= _role_permissions(db, u.role_id)]
+    return holders == [user.id]

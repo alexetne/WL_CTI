@@ -47,6 +47,7 @@ def test_create_user_temp_password_must_change(db, settings, admin, make_user):
     assert policy.team_ids_of(u) == [team.id]
     row, d = _last(db, Actions.USER_CREATED)
     assert row.source_ip == "1.1.1.1" and "password" not in row.details
+    assert temp not in row.details and u.password_hash not in row.details
     with pytest.raises(ValueError):
         svc.create_user(db, admin, email="BOB@example.com", name="x", role_id=role.id)
     with pytest.raises(ValueError):
@@ -70,14 +71,17 @@ def test_permissions_required(db, make_user):
 
 def test_last_admin_cannot_be_suspended_or_demoted(db, admin, make_user):
     lecteur = _role(db, "Lecteur")
-    with pytest.raises(ValueError):
-        svc.suspend(db, admin, admin, "manuel")
-    with pytest.raises(ValueError):
-        svc.disable(db, admin, admin)
-    with pytest.raises(ValueError):
-        svc.set_role(db, admin, admin, lecteur.id)
-    with pytest.raises(ValueError):
-        svc.update_user(db, admin, admin, valid_until=utcnow() - timedelta(days=1))
+    # pas d'auto-administration : refus de principe, même pour le dernier admin
+    for call in (lambda: svc.suspend(db, admin, admin, "manuel"),
+                 lambda: svc.disable(db, admin, admin),
+                 lambda: svc.set_role(db, admin, admin, lecteur.id)):
+        with pytest.raises(PermissionError):
+            call()
+    # protection du dernier admin (défense en profondeur, indépendante de l'acteur)
+    for call in (lambda: svc._suspend(db, admin, admin, "x", None),
+                 lambda: svc._protect_last_admin(db, admin, "rétrograder")):
+        with pytest.raises(ValueError):
+            call()
     assert admin.state == "active"
     other = make_user("Admin")
     svc.suspend(db, admin, other, "manuel")
@@ -164,6 +168,10 @@ def test_overdue_review_suspends(db, settings, make_user):
     _session(db, sess_user)
     assert {u.id for u in svc.users_review_due(db)} == {due.id, late.id, sess_user.id}
     assert svc.suspend_overdue_reviews(db, settings) == 2
+    from app import db as dbmod
+    with dbmod.SessionLocal() as fresh:  # le commit a bien eu lieu
+        assert fresh.get(User, late.id).state == "suspended"
+        assert fresh.get(User, due.id).state == "active"
     db.refresh(due)
     assert due.state == "active" and ok.state == "active"
     assert late.state == "suspended" and late.suspension_reason == "revue non faite"
@@ -201,8 +209,10 @@ def test_jobs_skip_last_active_admin(db, settings, make_user):
     sole.valid_until = utcnow() - timedelta(days=1)
     sole.next_review_at = old
     db.commit()
-    # un admin dont l'expiration est passée n'est plus actif : plus d'admin actif à protéger
-    assert svc.suspend_overdue_reviews(db, settings) == 1
+    # règle : le dernier compte admin d'état « active » est protégé, même expiré
+    assert svc.suspend_overdue_reviews(db, settings) == 0
+    assert svc.suspend_expired_accounts(db) == 0
+    assert sole.state == "active"
 
 
 def test_jobs_skip_sole_active_admin_overdue(db, settings, make_user):
@@ -310,3 +320,150 @@ def test_bootstrap_promotes_existing_user(db, settings, make_user):
     assert u.suspension_reason is None
     row, d = _last(db, Actions.USER_REACTIVATED)
     assert d["before"]["role"] == "Lecteur" and d["after"]["role"] == "Admin"
+
+
+# ---------------------------------------------------------------- fix round 1
+
+def test_user_manage_only_cannot_escalate(db, admin, make_user):
+    mgr_role = svc.create_role(db, admin, "GestUsers", ["entry.read", "user.manage"])
+    mgr = make_user("GestUsers")
+    other = make_user("Lecteur")
+    admin_role = _role(db, "Admin")
+    with pytest.raises(PermissionError):
+        svc.set_role(db, mgr, mgr, mgr_role.id)
+    with pytest.raises(PermissionError):
+        svc.set_role(db, mgr, mgr, admin_role.id)
+    with pytest.raises(PermissionError):
+        svc.set_role(db, mgr, other, admin_role.id)
+    with pytest.raises(PermissionError):
+        svc.create_user(db, mgr, email="x@y.z", name="x", role_id=admin_role.id)
+    with pytest.raises(PermissionError):
+        svc.admin_reset_password(db, mgr, admin)
+    for call in (lambda: svc.suspend(db, mgr, admin, "x"), lambda: svc.disable(db, mgr, admin),
+                 lambda: svc.unlock(db, mgr, admin), lambda: svc.revoke_sessions(db, mgr, admin),
+                 lambda: svc.update_user(db, mgr, admin, name="x"),
+                 lambda: svc.suspend(db, mgr, mgr, "x")):
+        with pytest.raises(PermissionError):
+            call()
+    svc.set_role(db, mgr, other, mgr_role.id)  # rôle de son niveau : autorisé
+    assert other.role_id == mgr_role.id
+
+
+def test_role_manage_only_cannot_grant_itself(db, admin, make_user):
+    svc.create_role(db, admin, "GestRoles", ["entry.read", "role.manage"])
+    holder = make_user("GestRoles")
+    mine = _role(db, "GestRoles")
+    with pytest.raises(PermissionError):
+        svc.update_role(db, holder, mine, perms=["entry.read", "role.manage", "user.manage"])
+    with pytest.raises(PermissionError):
+        svc.update_role(db, holder, mine, name="Autre")
+    with pytest.raises(PermissionError):
+        svc.create_role(db, holder, "Gros", ["user.manage"])
+    svc.create_role(db, holder, "Petit", ["entry.read"])
+
+
+def test_team_manage_only_cannot_self_grant(db, admin, make_user, make_team):
+    svc.create_role(db, admin, "GestEquipes", ["entry.read", "team.manage"])
+    holder = make_user("GestEquipes")
+    team = make_team()
+    own = make_team()
+    svc.add_member(db, admin, own, holder)
+    with pytest.raises(PermissionError):
+        svc.add_member(db, holder, team, holder)
+    with pytest.raises(PermissionError):
+        svc.add_scope(db, holder, cidr="10.0.0.0/8", user_id=holder.id)
+    with pytest.raises(PermissionError):
+        svc.add_scope(db, holder, cidr="10.0.0.0/8", team_id=own.id)
+    svc.add_scope(db, holder, cidr="10.0.0.0/8", team_id=team.id)
+    svc.add_scope(db, admin, cidr="10.1.0.0/16", user_id=admin.id)  # tout-puissant
+
+
+def test_non_managers_get_permission_error(db, make_user, make_team):
+    c = make_user("Contributeur")
+    t = make_team()
+    v = make_user("Lecteur")
+    for call in (lambda: svc.set_role(db, c, v, c.role_id), lambda: svc.disable(db, c, v),
+                 lambda: svc.admin_reset_password(db, c, v), lambda: svc.unlock(db, c, v),
+                 lambda: svc.reactivate(db, c, v), lambda: svc.update_team(db, c, t, name="x"),
+                 lambda: svc.add_member(db, c, t, v),
+                 lambda: svc.add_scope(db, c, cidr="10.0.0.0/8", team_id=t.id),
+                 lambda: svc.update_role(db, c, _role(db, "Lecteur"), name="z")):
+        with pytest.raises(PermissionError):
+            call()
+    assert not db.in_transaction()
+
+
+def test_reactivate_disabled_needs_all_permissions(db, admin, make_user):
+    svc.create_role(db, admin, "GestUsers", ["entry.read", "user.manage"])
+    mgr = make_user("GestUsers")
+    dis = make_user("Lecteur", state="disabled")
+    with pytest.raises(PermissionError):
+        svc.reactivate(db, mgr, dis)
+    susp = make_user("Lecteur", state="suspended")
+    svc.reactivate(db, mgr, susp)
+    svc.reactivate(db, admin, dis)
+    assert dis.state == "active"
+
+
+def test_reactivate_with_expired_valid_until(db, admin, make_user):
+    u = make_user(state="suspended", valid_until=utcnow() - timedelta(days=1))
+    with pytest.raises(ValueError):
+        svc.reactivate(db, admin, u)
+    with pytest.raises(ValueError):
+        svc.reactivate(db, admin, u, valid_until=utcnow() - timedelta(hours=1))
+    svc.reactivate(db, admin, u, valid_until=utcnow() + timedelta(days=10))
+    assert u.state == "active" and u.valid_until > utcnow() and u.reactivated_at is not None
+    assert svc.suspend_expired_accounts(db) == 0
+
+
+def test_reactivation_not_undone_by_inactivity_job(db, settings, admin, make_user):
+    old = utcnow() - timedelta(days=settings.inactivity_suspend_days + 30)
+    u = make_user(state="suspended", created_at=old, last_login_at=old)
+    svc.reactivate(db, admin, u)
+    assert svc.suspend_inactive(db, settings) == 0 and u.state == "active"
+
+
+def test_auto_suspend_isolates_failures(db, settings, make_user, monkeypatch, caplog):
+    old = utcnow() - timedelta(days=500)
+    bad = make_user(created_at=old)
+    good = make_user(created_at=old)
+    real = svc._suspend
+
+    def flaky(db_, actor, user, reason, ip):
+        if user.id == bad.id:
+            raise RuntimeError("boom")
+        return real(db_, actor, user, reason, ip)
+    monkeypatch.setattr(svc, "_suspend", flaky)
+    assert svc.suspend_inactive(db, settings) == 1
+    assert good.state == "suspended" and bad.state == "active"
+    assert "boom" in caplog.text
+
+
+def test_no_transaction_left_open(db, admin, make_user):
+    u = make_user()
+    svc.update_user(db, admin, u, name=u.name)  # sans effet
+    assert not db.in_transaction()
+    with pytest.raises(ValueError):
+        svc.create_team(db, admin, name="  ")
+    assert not db.in_transaction()
+
+
+def test_add_scope_audit_keeps_raw_when_normalised(db, admin, make_team):
+    t = make_team()
+    svc.add_scope(db, admin, cidr=" 10.1.2.3/24 ", team_id=t.id)
+    _, d = _last(db, Actions.SCOPE_ADDED)
+    assert d["after"]["raw"] == "10.1.2.3/24" and d["after"]["cidr"] == "10.1.2.0/24"
+    svc.add_scope(db, admin, cidr="10.5.0.0/16", team_id=t.id)
+    _, d = _last(db, Actions.SCOPE_ADDED)
+    assert "raw" not in d["after"]
+
+
+def test_bootstrap_active_user_logs_role_changed_and_forces_change(db, settings, make_user):
+    u = make_user("Lecteur", email="root@example.com")
+    settings.bootstrap_admin_email = "root@example.com"
+    settings.bootstrap_admin_password = "UnMotDePasseSolide123"
+    svc.bootstrap_admin(db, settings)
+    assert u.must_change_password is True
+    assert security.verify_password(u.password_hash, "UnMotDePasseSolide123")
+    _last(db, Actions.USER_ROLE_CHANGED)
+    assert db.query(AuditLog).filter_by(action=Actions.USER_REACTIVATED).count() == 0

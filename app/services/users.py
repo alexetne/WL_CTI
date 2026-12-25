@@ -1,4 +1,5 @@
 """Service des comptes, équipes, rôles et cycle de vie (suspensions, revues, démarrage)."""
+import functools
 import logging
 from datetime import datetime, timedelta
 
@@ -55,8 +56,32 @@ def _next_review(settings: Settings) -> datetime:
 
 
 def _protect_last_admin(db: DbSession, user: User, what: str) -> None:
-    if policy.is_last_active_admin(db, user):
+    """Règle unique : le dernier compte admin d'état « active » (même expiré) est intouchable."""
+    if policy.is_last_admin_account(db, user):
         raise ValueError(f"Impossible de {what} le dernier administrateur actif.")
+
+
+def _tx(fn):
+    """Aucune transaction ouverte à la sortie : rollback sur erreur et sur sortie sans commit
+    (BEGIN IMMEDIATE : toute lecture prend le verrou d'écriture)."""
+    @functools.wraps(fn)
+    def wrapper(db, *args, **kwargs):
+        try:
+            result = fn(db, *args, **kwargs)
+        except BaseException:
+            db.rollback()
+            raise
+        if db.in_transaction():
+            db.rollback()
+        return result
+    return wrapper
+
+
+def _can_admin(actor: User, user: User, what: str) -> None:
+    if actor.id == user.id:
+        raise PermissionError(f"Vous ne pouvez pas {what} votre propre compte.")
+    if not policy.can_administer_user(actor, user):
+        raise PermissionError(f"Vous n'avez pas le droit de {what} ce compte.")
 
 
 def _apply_fields(db: DbSession, actor: User, obj, fields: dict, allowed: tuple,
@@ -76,12 +101,15 @@ def _apply_fields(db: DbSession, actor: User, obj, fields: dict, allowed: tuple,
 
 # ------------------------------------------------------------------- comptes
 
+@_tx
 def create_user(db: DbSession, actor: User, *, email: str, name: str, role_id: int,
                 team_ids=(), valid_until: datetime | None = None,
                 ttl_max_days: int | None = None, can_permanent: bool | None = None,
                 ip: str | None = None, settings: Settings | None = None) -> tuple[User, str]:
     settings = settings or get_settings()
     _require(actor, "user.manage", "créer des comptes")
+    if not policy.can_assign_role(actor, role_id):
+        raise PermissionError("Vous ne pouvez pas attribuer un rôle plus privilégié que le vôtre.")
     email = email.strip().lower()
     if not email:
         raise ValueError("L'adresse e-mail est obligatoire.")
@@ -117,25 +145,28 @@ def create_user(db: DbSession, actor: User, *, email: str, name: str, role_id: i
     return user, temp
 
 
+@_tx
 def update_user(db: DbSession, actor: User, user: User, *, ip: str | None = None,
                 **fields) -> User:
-    _require(actor, "user.manage", "modifier des comptes")
+    _can_admin(actor, user, "modifier")
     _check_ttl(fields.get("ttl_max_days"))
     if "name" in fields:
         fields["name"] = fields["name"].strip()
-    vu = fields.get("valid_until")
-    if vu is not None and vu <= utcnow():
-        _protect_last_admin(db, user, "faire expirer")
+    if fields.get("valid_until") is not None:
+        _protect_last_admin(db, user, "limiter la validité du")
     _apply_fields(db, actor, user, fields, _USER_FIELDS, Actions.USER_UPDATED, user.email, ip)
     return user
 
 
+@_tx
 def set_role(db: DbSession, actor: User, user: User, role_id: int,
              ip: str | None = None) -> User:
-    _require(actor, "user.manage", "changer le rôle des comptes")
+    _can_admin(actor, user, "changer le rôle de")
     role = db.get(Role, role_id)
     if role is None:
         raise ValueError("Rôle inconnu.")
+    if not policy.can_assign_role(actor, role.id):
+        raise PermissionError("Vous ne pouvez pas attribuer un rôle plus privilégié que le vôtre.")
     if role.id == user.role_id:
         return user
     if not policy.role_is_admin(db, role.id):
@@ -157,22 +188,25 @@ def _suspend(db: DbSession, actor: User | None, user: User, reason: str,
     user.state = "suspended"
     user.suspension_reason = reason
     _revoke_sessions(db, user)
+    db.flush()
     log_event(db, actor=actor, action=Actions.USER_SUSPENDED, target=user.email, ip=ip,
               details={"before": before,
                        "after": {"state": "suspended", "suspension_reason": reason}})
 
 
+@_tx
 def suspend(db: DbSession, actor: User, user: User, reason: str = "manuel",
             ip: str | None = None) -> User:
-    _require(actor, "user.manage", "suspendre des comptes")
+    _can_admin(actor, user, "suspendre")
     _suspend(db, actor, user, (reason or "").strip() or "manuel", ip)
     db.commit()
     return user
 
 
+@_tx
 def disable(db: DbSession, actor: User, user: User, ip: str | None = None) -> User:
     """Désactivation définitive ; seul un compte avec user.manage pourra le réactiver."""
-    _require(actor, "user.manage", "désactiver des comptes")
+    _can_admin(actor, user, "désactiver")
     if user.state == "disabled":
         raise ValueError("Le compte est déjà désactivé.")
     _protect_last_admin(db, user, "désactiver")
@@ -186,16 +220,32 @@ def disable(db: DbSession, actor: User, user: User, ip: str | None = None) -> Us
     return user
 
 
+@_tx
 def reactivate(db: DbSession, actor: User, user: User, ip: str | None = None,
-               settings: Settings | None = None) -> User:
-    """Réactive un compte suspendu ou désactivé (user.manage, y compris pour « désactivé »)."""
+               settings: Settings | None = None, valid_until: datetime | None = None) -> User:
+    """Réactive un compte suspendu ou désactivé (« désactivé » : admin seulement).
+
+    Refusée si la fin de validité est dépassée, sauf nouvelle date future fournie."""
     settings = settings or get_settings()
-    _require(actor, "user.manage", "réactiver des comptes")
+    _can_admin(actor, user, "réactiver")
+    if not policy.can_reactivate_user(actor, user):
+        raise PermissionError("Seul un administrateur peut réactiver un compte désactivé.")
     if user.state == "active":
         raise ValueError("Le compte est déjà actif.")
+    now = utcnow()
+    if valid_until is not None:
+        if valid_until <= now:
+            raise ValueError("La nouvelle fin de validité doit être dans le futur.")
+        if policy.is_last_admin_account(db, user):
+            raise ValueError("Impossible de limiter la validité du dernier administrateur actif.")
+    elif user.valid_until is not None and user.valid_until <= now:
+        raise ValueError("La fin de validité du compte est dépassée : indiquez une nouvelle date.")
     before = {"state": user.state, "suspension_reason": user.suspension_reason,
               "failed_logins": user.failed_logins, "locked_until": _val(user.locked_until),
-              "next_review_at": _val(user.next_review_at)}
+              "next_review_at": _val(user.next_review_at), "valid_until": _val(user.valid_until)}
+    if valid_until is not None:
+        user.valid_until = valid_until
+    user.reactivated_at = now
     user.state = "active"
     user.suspension_reason = None
     user.failed_logins = 0
@@ -205,13 +255,15 @@ def reactivate(db: DbSession, actor: User, user: User, ip: str | None = None,
               details={"before": before,
                        "after": {"state": "active", "suspension_reason": None,
                                  "failed_logins": 0, "locked_until": None,
-                                 "next_review_at": _val(user.next_review_at)}})
+                                 "next_review_at": _val(user.next_review_at),
+                                 "valid_until": _val(user.valid_until)}})
     db.commit()
     return user
 
 
+@_tx
 def unlock(db: DbSession, actor: User, user: User, ip: str | None = None) -> User:
-    _require(actor, "user.manage", "déverrouiller des comptes")
+    _can_admin(actor, user, "déverrouiller")
     before = {"failed_logins": user.failed_logins, "locked_until": _val(user.locked_until)}
     user.failed_logins = 0
     user.locked_until = None
@@ -221,10 +273,11 @@ def unlock(db: DbSession, actor: User, user: User, ip: str | None = None) -> Use
     return user
 
 
+@_tx
 def admin_reset_password(db: DbSession, actor: User, user: User, ip: str | None = None,
                          settings: Settings | None = None) -> str:
     """Mot de passe temporaire, à afficher une seule fois ; sessions révoquées."""
-    _require(actor, "user.manage", "réinitialiser des mots de passe")
+    _can_admin(actor, user, "réinitialiser le mot de passe de")
     temp = security.generate_temp_password()
     security.set_password(db, user, temp, must_change=True, settings=settings)
     log_event(db, actor=actor, action=Actions.AUTH_PASSWORD_RESET_BY_ADMIN, target=user.email,
@@ -233,8 +286,9 @@ def admin_reset_password(db: DbSession, actor: User, user: User, ip: str | None 
     return temp
 
 
+@_tx
 def revoke_sessions(db: DbSession, actor: User, user: User, ip: str | None = None) -> int:
-    _require(actor, "user.manage", "révoquer des sessions")
+    _can_admin(actor, user, "révoquer les sessions de")
     n = _revoke_sessions(db, user)
     log_event(db, actor=actor, action=Actions.USER_SESSIONS_REVOKED, target=user.email, ip=ip,
               details={"before": {}, "after": {"revoked": n}})
@@ -244,6 +298,7 @@ def revoke_sessions(db: DbSession, actor: User, user: User, ip: str | None = Non
 
 # ------------------------------------------------------- équipes, périmètres
 
+@_tx
 def create_team(db: DbSession, actor: User, *, name: str, ttl_max_days: int | None = None,
                 can_permanent: bool | None = None, ip: str | None = None) -> Team:
     _require(actor, "team.manage", "gérer les équipes")
@@ -263,6 +318,7 @@ def create_team(db: DbSession, actor: User, *, name: str, ttl_max_days: int | No
     return team
 
 
+@_tx
 def update_team(db: DbSession, actor: User, team: Team, *, ip: str | None = None,
                 **fields) -> Team:
     _require(actor, "team.manage", "gérer les équipes")
@@ -276,9 +332,12 @@ def update_team(db: DbSession, actor: User, team: Team, *, ip: str | None = None
     return team
 
 
+@_tx
 def add_member(db: DbSession, actor: User, team: Team, user: User,
                ip: str | None = None) -> None:
     _require(actor, "team.manage", "gérer les équipes")
+    if not policy.can_grant_to_self(actor, user_id=user.id):
+        raise PermissionError("Vous ne pouvez pas vous ajouter vous-même à une équipe.")
     if db.get(TeamMember, (team.id, user.id)) is not None:
         raise ValueError(f"{user.email} est déjà membre de {team.name}.")
     db.add(TeamMember(team_id=team.id, user_id=user.id))
@@ -287,6 +346,7 @@ def add_member(db: DbSession, actor: User, team: Team, user: User,
     db.commit()
 
 
+@_tx
 def remove_member(db: DbSession, actor: User, team: Team, user: User,
                   ip: str | None = None) -> None:
     _require(actor, "team.manage", "gérer les équipes")
@@ -299,16 +359,19 @@ def remove_member(db: DbSession, actor: User, team: Team, user: User,
     db.commit()
 
 
+@_tx
 def add_scope(db: DbSession, actor: User, *, cidr: str, team_id: int | None = None,
               user_id: int | None = None, ip: str | None = None) -> Scope:
     _require(actor, "team.manage", "gérer les périmètres")
     if (team_id is None) == (user_id is None):
         raise ValueError("Un périmètre appartient à une équipe ou à un utilisateur, pas aux deux.")
+    if not policy.can_grant_to_self(actor, user_id=user_id, team_id=team_id):
+        raise PermissionError("Vous ne pouvez pas vous ajouter un périmètre à vous-même.")
     owner = db.get(Team, team_id) if team_id is not None else db.get(User, user_id)
     if owner is None:
         raise ValueError("Propriétaire du périmètre inconnu.")
     try:
-        value, _net, _changed = netutil.normalize(cidr)
+        value, _net, changed = netutil.normalize(cidr)
     except ValueError:
         raise ValueError(f"Périmètre invalide : {cidr.strip()!r}.") from None
     owner_filter = Scope.team_id == team_id if team_id is not None else Scope.user_id == user_id
@@ -319,11 +382,14 @@ def add_scope(db: DbSession, actor: User, *, cidr: str, team_id: int | None = No
     db.flush()
     label = f"équipe {owner.name}" if team_id is not None else f"utilisateur {owner.email}"
     log_event(db, actor=actor, action=Actions.SCOPE_ADDED, target=value, ip=ip,
-              details={"before": {}, "after": {"cidr": value, "owner": label}})
+              details={"before": {},
+                       "after": {"cidr": value, "owner": label,
+                                 **({"raw": cidr.strip()} if changed else {})}})
     db.commit()
     return scope
 
 
+@_tx
 def remove_scope(db: DbSession, actor: User, scope: Scope, ip: str | None = None) -> None:
     _require(actor, "team.manage", "gérer les périmètres")
     if scope.team_id is not None:
@@ -347,6 +413,7 @@ def _clean_perms(perms) -> list[str]:
     return sorted(perms)
 
 
+@_tx
 def create_role(db: DbSession, actor: User, name: str, perms, ip: str | None = None) -> Role:
     _require(actor, "role.manage", "gérer les rôles")
     name = name.strip()
@@ -355,6 +422,8 @@ def create_role(db: DbSession, actor: User, name: str, perms, ip: str | None = N
     if db.execute(select(Role).filter_by(name=name)).scalar_one_or_none():
         raise ValueError(f"Le rôle {name} existe déjà.")
     perms = _clean_perms(perms)
+    if not policy.can_define_role(actor, None, set(perms)):
+        raise PermissionError("Vous ne pouvez pas accorder des permissions que vous n'avez pas.")
     role = Role(name=name, locked=False)
     db.add(role)
     db.flush()
@@ -366,11 +435,16 @@ def create_role(db: DbSession, actor: User, name: str, perms, ip: str | None = N
     return role
 
 
+@_tx
 def update_role(db: DbSession, actor: User, role: Role, *, name: str | None = None,
                 perms=None, ip: str | None = None) -> Role:
     _require(actor, "role.manage", "gérer les rôles")
     if role.locked:
         raise ValueError(f"Le rôle {role.name} est verrouillé.")
+    wanted = (set(_clean_perms(perms)) if perms is not None
+              else policy._role_permissions(db, role.id))
+    if not policy.can_define_role(actor, role, wanted):
+        raise PermissionError("Vous ne pouvez pas modifier ce rôle avec ces permissions.")
     before, after = {}, {}
     if name is not None and name.strip() != role.name:
         name = name.strip()
@@ -403,6 +477,7 @@ def update_role(db: DbSession, actor: User, role: Role, *, name: str | None = No
 
 # ------------------------------------------------------------- revue des comptes
 
+@_tx
 def review_user(db: DbSession, reviewer: User, user: User, *, keep: bool,
                 ip: str | None = None, settings: Settings | None = None) -> User:
     settings = settings or get_settings()
@@ -430,6 +505,7 @@ def review_user(db: DbSession, reviewer: User, user: User, *, keep: bool,
 
 # --------------------------------------------------------------------- jobs
 
+@_tx
 def users_review_due(db: DbSession) -> list[User]:
     now = utcnow()
     return list(db.scalars(
@@ -438,17 +514,24 @@ def users_review_due(db: DbSession) -> list[User]:
 
 
 def _auto_suspend(db: DbSession, users: list[User], reason: str) -> int:
+    """Une suspension par utilisateur, isolée dans son savepoint ; le dernier admin est ignoré."""
     count = 0
     for user in users:
-        if user.state != "active" or policy.is_last_active_admin(db, user):
-            continue
-        _suspend(db, None, user, reason, None)
-        count += 1
+        try:
+            with db.begin_nested():
+                _suspend(db, None, user, reason, None)
+            count += 1
+        except ValueError:
+            logger.info("suspension automatique ignorée pour %s (dernier administrateur)",
+                        user.email)
+        except Exception:
+            logger.exception("suspension automatique impossible pour l'utilisateur %s", user.id)
     if count:
         db.commit()
     return count
 
 
+@_tx
 def suspend_overdue_reviews(db: DbSession, settings: Settings | None = None) -> int:
     settings = settings or get_settings()
     limit = utcnow() - timedelta(days=settings.user_review_grace_days)
@@ -458,14 +541,17 @@ def suspend_overdue_reviews(db: DbSession, settings: Settings | None = None) -> 
     return _auto_suspend(db, users, "revue non faite")
 
 
+@_tx
 def suspend_inactive(db: DbSession, settings: Settings | None = None) -> int:
     settings = settings or get_settings()
     limit = utcnow() - timedelta(days=settings.inactivity_suspend_days)
     users = [u for u in db.scalars(select(User).where(User.state == "active").order_by(User.id))
-             if (u.last_login_at or u.created_at) <= limit]
+             if max(d for d in (u.last_login_at, u.created_at, u.reactivated_at)
+                    if d is not None) <= limit]
     return _auto_suspend(db, users, "inactivité")
 
 
+@_tx
 def suspend_expired_accounts(db: DbSession) -> int:
     now = utcnow()
     users = list(db.scalars(
@@ -476,6 +562,7 @@ def suspend_expired_accounts(db: DbSession) -> int:
 
 # ---------------------------------------------------------------- démarrage
 
+@_tx
 def bootstrap_admin(db: DbSession, settings: Settings | None = None) -> User | None:
     settings = settings or get_settings()
     email = settings.bootstrap_admin_email.strip().lower()
@@ -502,6 +589,7 @@ def bootstrap_admin(db: DbSession, settings: Settings | None = None) -> User | N
                   details={"before": {}, "after": {"role": admin_role.name, "bootstrap": True}})
     else:
         old_role = db.get(Role, user.role_id)
+        was_active = user.state == "active"
         before = {"role": old_role.name if old_role else None, "state": user.state,
                   "valid_until": _val(user.valid_until)}
         user.role_id = admin_role.id
@@ -509,14 +597,17 @@ def bootstrap_admin(db: DbSession, settings: Settings | None = None) -> User | N
         user.suspension_reason = None
         user.failed_logins = 0
         user.locked_until = None
-        if user.valid_until is not None and user.valid_until <= now:
+        if user.valid_until is not None:
             user.valid_until = None
+        if not was_active:
+            user.reactivated_at = now
         user.next_review_at = _next_review(settings)
-        if user.password_hash is None:
-            security.set_password(db, user, password, must_change=False, settings=settings)
-        log_event(db, actor=None, action=Actions.USER_REACTIVATED, target=email,
+        security.set_password(db, user, password, must_change=True, settings=settings)
+        log_event(db, actor=None,
+                  action=Actions.USER_ROLE_CHANGED if was_active else Actions.USER_REACTIVATED,
+                  target=email,
                   details={"before": before,
                            "after": {"role": admin_role.name, "state": "active",
-                                     "valid_until": _val(user.valid_until), "bootstrap": True}})
+                                     "valid_until": None, "bootstrap": True}})
     db.commit()
     return user
