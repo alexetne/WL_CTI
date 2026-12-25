@@ -13,7 +13,7 @@ services:
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
-      - ${WL_HOST_OUTPUT_DIR}:/out
+      - ${WL_HOST_OUTPUT_DIR:?définir WL_HOST_OUTPUT_DIR dans .env}:/out
     networks:
       - wl
 

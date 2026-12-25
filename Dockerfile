@@ -1,19 +1,25 @@
 FROM python:3.12-slim
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# version de uv figée (builds reproductibles) ; à monter volontairement
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv
 
 ARG UID=1000
 ARG GID=1000
-RUN groupadd --gid ${GID} wl && useradd --uid ${UID} --gid ${GID} --create-home --shell /usr/sbin/nologin wl
+# -o : l'UID/GID de l'hôte peut déjà exister dans l'image (GID 20 « staff » de macOS = « dialout »)
+RUN groupadd -o --gid ${GID} wl \
+    && useradd -o --uid ${UID} --gid ${GID} --create-home --shell /usr/sbin/nologin wl
 
 WORKDIR /app
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+# UV_PYTHON_DOWNLOADS=never : on utilise le Python de l'image, jamais un Python téléchargé
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
+    PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 \
+    DATA_DIR=/app/data LOG_DIR=/app/logs WL_OUTPUT_DIR=/out
 
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY app ./app
-RUN mkdir -p /app/data /app/logs && chown -R wl:wl /app/data /app/logs
+RUN mkdir -p /app/data /app/logs /out && chown -R wl:wl /app/data /app/logs /out
 
 USER wl
 EXPOSE 8000

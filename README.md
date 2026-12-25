@@ -17,10 +17,10 @@ curl -fs http://localhost:8000/healthz     # {"status":"ok"}
 
 À renseigner dans `.env` avant de démarrer :
 
-- `SECRET_KEY` : 32 caractères minimum. **L'application refuse de démarrer** avec la valeur par défaut (`change-me`) ou une clé trop courte.
+- `SECRET_KEY` : 32 caractères minimum. **L'application refuse de démarrer** avec une valeur d'exemple (`change-me` ou celle de `.env.example`) ou une clé trop courte.
 - `APP_BASE_URL` : l'URL publique de l'application (par exemple `https://wl.example.org`). Elle sert aux liens des mails et au contrôle d'origine des formulaires. Si elle garde sa valeur par défaut (`http://localhost:8000`), un avertissement est écrit au démarrage.
 - `BOOTSTRAP_ADMIN_EMAIL` et `BOOTSTRAP_ADMIN_PASSWORD` (voir ci-dessous).
-- `WL_HOST_OUTPUT_DIR` : dossier de l'hôte monté sur `/out` (`WL_OUTPUT_DIR=/out` dans le conteneur). Commencer par un dossier de test.
+- `WL_HOST_OUTPUT_DIR` : dossier de l'hôte monté sur `/out` (`WL_OUTPUT_DIR=/out` dans le conteneur). Commencer par un dossier de test. Obligatoire : `docker compose` refuse de démarrer s'il n'est pas défini.
 - `COOKIE_SECURE=true` impose HTTPS. Pour un essai en HTTP local uniquement, mettre `COOKIE_SECURE=false`.
 
 Le conteneur tourne sous l'utilisateur `wl` (UID/GID 1000 par défaut). Pour que `./data`, `./logs` et le dossier de sortie soient inscriptibles, renseigner dans `.env` `WL_UID` et `WL_GID` avec `id -u` et `id -g` de l'hôte (propriétaire de ces dossiers), puis reconstruire : `docker compose up -d --build`. (`UID` et `GID` sont réservées par le shell : ne pas les utiliser.)
@@ -37,6 +37,14 @@ Au démarrage, si `BOOTSTRAP_ADMIN_EMAIL` et `BOOTSTRAP_ADMIN_PASSWORD` sont ren
 - L'opération est inscrite au journal d'audit.
 
 Une fois connecté, créez les équipes (avec leurs périmètres réseau) et les comptes depuis le menu d'administration, puis retirez le mot de passe du `.env`.
+
+**Avant le premier ajout d'entrée.** Un ajout n'est accepté que dans un périmètre réseau de l'auteur, et une entrée est rattachée à une équipe. L'admin initial n'a ni équipe ni périmètre : sans préparation, tous ses ajouts sont refusés. Depuis l'administration :
+
+1. **Équipes** : créer une équipe (par exemple `SOC`) et lui ajouter un ou plusieurs périmètres (par exemple `10.0.0.0/8`). Mettre « Entrées permanentes » sur « Autorisées » si l'équipe doit pouvoir en créer.
+2. Ajouter l'admin (et les autres comptes) comme membres de cette équipe.
+3. Variante : donner un périmètre personnel à un compte depuis sa fiche utilisateur (**Utilisateurs**, puis le compte). Le compte doit tout de même être membre d'une équipe, à laquelle ses entrées sont rattachées.
+
+**Deux admins, deux dates de fin de validité.** Si tous les comptes admin ont une date de fin de validité, ils peuvent expirer ensemble et plus personne ne peut administrer. Gardez au moins un admin sans date de fin. En cas de blocage, l'admin initial (`BOOTSTRAP_ADMIN_EMAIL` et `BOOTSTRAP_ADMIN_PASSWORD` renseignés, puis redémarrage) recrée ou réactive un admin, puisqu'il n'existe alors plus d'admin actif.
 
 ## Mise en production : bascule test vers prod
 
@@ -109,6 +117,8 @@ docker compose --profile tls up -d
 ```
 
 Caddy écoute sur 80 et 443 et relaie vers `app:8000`. Le réseau Compose est fixé à `172.28.0.0/24` et Caddy y a l'adresse fixe `172.28.0.10` : mettez `TRUSTED_PROXIES=172.28.0.10/32` (cette seule adresse, **pas** tout le sous-réseau) pour que les IP clientes (journal, flux, verrouillage de connexion) soient les bonnes. Ne faites pas confiance à `172.28.0.1` ni au sous-réseau entier : la passerelle du réseau est l'adresse d'où arrivent les connexions directes au port publié, et un client pourrait alors falsifier `X-Forwarded-For`. N'oubliez pas `APP_BASE_URL=https://...`.
+
+Si `172.28.0.0/24` est déjà utilisé sur l'hôte ou le réseau (VPN, autre réseau Docker), `docker compose up` échoue ou des routes entrent en conflit. Choisissez alors un autre sous-réseau dans `docker-compose.yml` (`networks.wl.ipam.config.subnet`, par exemple `172.29.5.0/24`), donnez à Caddy une adresse de ce sous-réseau (`ipv4_address`, par exemple `172.29.5.10`) et reportez cette même adresse dans `TRUSTED_PROXIES` (`172.29.5.10/32`).
 
 Par défaut, le port 8000 de l'application n'est publié que sur `127.0.0.1` : seuls l'hôte et Caddy y accèdent.
 
