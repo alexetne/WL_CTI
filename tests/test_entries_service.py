@@ -5,7 +5,7 @@ import pytest
 from app.audit import Actions
 from app.models import AuditLog, Entry
 from app.services import entries as svc
-from app.timeutil import utcnow
+from app.timeutil import to_local, utcnow
 
 
 def _file(settings):
@@ -67,7 +67,7 @@ def test_duplicate_message_names_author(db, setup, make_user):
     res = _add(db, user, "10.10.1.1")
     assert res[0].status == "duplicate"
     assert "auteur@example.com" in res[0].message
-    assert utcnow().strftime("%d/%m/%Y") in res[0].message
+    assert to_local(utcnow()).strftime("%d/%m/%Y") in res[0].message
     assert res[0].existing is not None
 
 
