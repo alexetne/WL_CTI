@@ -28,12 +28,15 @@ logger = logging.getLogger("app.main")
 
 
 MIN_SECRET_KEY_LENGTH = 32
+# valeurs d'exemple connues : défaut du code et valeur de .env.example
+PLACEHOLDER_SECRET_KEYS = frozenset({Settings.model_fields["secret_key"].default,
+                                     "A-REMPLACER-par-une-cle-generee"})
 
 
 def check_secret_key(s: Settings) -> None:
-    """Refuse de démarrer avec la clé par défaut ou une clé trop courte."""
-    if s.secret_key == Settings.model_fields["secret_key"].default \
-            or len(s.secret_key) < MIN_SECRET_KEY_LENGTH:
+    """Refuse de démarrer avec une clé d'exemple ou une clé trop courte."""
+    key = s.secret_key.strip()
+    if key in PLACEHOLDER_SECRET_KEYS or len(s.secret_key) < MIN_SECRET_KEY_LENGTH:
         raise RuntimeError(
             f"SECRET_KEY absente, par défaut ou trop courte (minimum {MIN_SECRET_KEY_LENGTH} "
             "caractères). Générez-en une : python -c \"import secrets;"

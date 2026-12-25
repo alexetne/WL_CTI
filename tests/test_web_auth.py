@@ -562,3 +562,18 @@ def test_app_does_not_start_with_default_secret_key(settings):
     with pytest.raises(RuntimeError, match="SECRET_KEY"):
         with TestClient(create_app(bad)):
             pass
+
+
+def test_env_example_secret_key_placeholder_rejected(settings, monkeypatch):
+    from pathlib import Path
+
+    import pytest
+
+    from app import main
+    example = Path(__file__).resolve().parent.parent / ".env.example"
+    value = next(line.split("=", 1)[1].strip() for line in example.read_text().splitlines()
+                 if line.startswith("SECRET_KEY="))
+    monkeypatch.setattr(main, "MIN_SECRET_KEY_LENGTH", 1)  # refus dû à la valeur, pas à la longueur
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        main.check_secret_key(settings.model_copy(update={"secret_key": value}))
+    main.check_secret_key(settings.model_copy(update={"secret_key": "une-vraie-cle"}))
