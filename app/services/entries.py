@@ -3,7 +3,7 @@ import ipaddress
 import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Literal
+from typing import Literal, NoReturn
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -239,6 +239,18 @@ def add_entries(db: Session, user: User, text: str, *, kind: str, ttl_days: int 
     return [p.result for p in plans]
 
 
+def _denied(db: Session, user: User, entry: Entry, op: str, reason: str,
+            ip: str | None) -> NoReturn:
+    """Refus journalisé (entry.denied) et commité avant d'être levé ; rien d'autre de
+    l'appelant n'est commité (rollback d'abord)."""
+    value, entry_id = entry.value, entry.id
+    db.rollback()
+    log_event(db, actor=user, action=Actions.ENTRY_DENIED, target=value, ip=ip,
+              details={"id": entry_id, "op": op, "reason": reason})
+    db.commit()
+    raise policy.AccessDenied(reason)
+
+
 def extend(db: Session, user: User, entry: Entry, *, ttl_days: int | None = None,
            ip: str | None = None, settings: Settings | None = None) -> Entry:
     settings = settings or get_settings()
@@ -247,11 +259,11 @@ def extend(db: Session, user: User, entry: Entry, *, ttl_days: int | None = None
     if entry.status != "active":
         raise ValueError("L'entrée n'est plus active.")
     if not policy.can_manage_entry(user, entry):
-        raise PermissionError("Vous n'avez pas le droit de gérer cette entrée.")
+        _denied(db, user, entry, "extend", "Vous n'avez pas le droit de gérer cette entrée.", ip)
     ttl = entry.ttl_days if ttl_days is None else ttl_days
     decision = policy.check_add(user, ipaddress.ip_network(entry.value, strict=False), "temp", ttl)
     if not decision.allowed:
-        raise PermissionError(decision.reason)
+        _denied(db, user, entry, "extend", decision.reason, ip)
     now = utcnow()
     old = entry.expires_at
     entry.ttl_days = ttl
@@ -274,7 +286,7 @@ def confirm_review(db: Session, user: User, entry: Entry, ip: str | None = None,
     if entry.status != "active":
         raise ValueError("L'entrée n'est plus active.")
     if not policy.can_confirm_review(user, entry):
-        raise PermissionError("Vous n'avez pas le droit de confirmer cette entrée.")
+        _denied(db, user, entry, "review", "Vous n'avez pas le droit de confirmer cette entrée.", ip)
     now = utcnow()
     entry.next_review_at = now + timedelta(days=settings.review_interval_days)
     entry.last_reviewed_at = now
@@ -296,7 +308,7 @@ def remove(db: Session, user: User, entry: Entry, reason: str, ip: str | None = 
     if entry.status != "active":
         raise ValueError("L'entrée n'est plus active.")
     if not policy.can_manage_entry(user, entry):
-        raise PermissionError("Vous n'avez pas le droit de gérer cette entrée.")
+        _denied(db, user, entry, "remove", "Vous n'avez pas le droit de gérer cette entrée.", ip)
     entry.status = "removed"
     entry.removed_at = utcnow()
     entry.removed_by_id = user.id

@@ -9,6 +9,7 @@ Règles de ce module :
 """
 import ipaddress
 import json
+import logging
 from datetime import date, timedelta
 from urllib.parse import urlencode
 
@@ -24,6 +25,8 @@ from app.timeutil import to_local, utcnow
 from app.web.deps import client_ip, current_user, is_htmx, render, require
 
 router = APIRouter()
+logger = logging.getLogger("app.web.entries")
+SYSTEM_ERROR = "Erreur système : l'opération n'a pas pu aboutir. Consultez la page État."
 
 PAGE_SIZE = 100
 SOON_DAYS = 7
@@ -263,11 +266,15 @@ def add(request: Request, values: str = Form(""), ttl: str = Form(""), until: st
         results = svc.add_entries(db, user, values, kind=kind, ttl_days=days, until=until_d,
                                   team_id=parse_team(team_id), reason=reason,
                                   ip=client_ip(request, settings), settings=settings)
-    except PermissionError as exc:
+    except policy.AccessDenied as exc:
         db.commit()
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except ValueError as exc:
         message = str(exc)  # saisie conservée pour correction
+    except OSError:
+        logger.exception("ajout : erreur système")
+        db.rollback()
+        message = SYSTEM_ERROR
     else:
         lines, summary = lines_view(results, done=True)
         done = True
@@ -416,11 +423,15 @@ def _run(request, entry_id, user, db, settings, action, ok_message):
     entry = _get_entry(db, entry_id)
     try:
         action(entry)
-    except PermissionError as exc:
+    except policy.AccessDenied as exc:
         db.commit()  # idem : `user` reste lisible par la page d'erreur
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except ValueError as exc:
         return _row_response(request, db, user, entry, settings, str(exc), "error")
+    except OSError:
+        logger.exception("action sur l'entrée %s : erreur système", entry_id)
+        db.rollback()
+        return _row_response(request, db, user, entry, settings, SYSTEM_ERROR, "error")
     return _row_response(request, db, user, entry, settings, ok_message(entry), "ok")
 
 

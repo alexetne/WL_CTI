@@ -383,3 +383,15 @@ def test_user_manager_cannot_assign_or_touch_admin(client, db, make_user):
     u = fresh(db, User, id=boss.id)[0]
     assert u.name != "Pirate" and not u.must_change_password
     assert not audit_rows(db, Actions.AUTH_PASSWORD_RESET_BY_ADMIN)
+
+
+def test_admin_os_permission_error_is_not_a_403(client, db, make_user, monkeypatch):
+    from app.services import users as svc
+    target = mk(make_user)
+    tok = login(client, admin(make_user))
+
+    def eacces(*a, **k):
+        raise PermissionError(13, "Permission denied", "/srv/secret")
+    monkeypatch.setattr(svc, "unlock", eacces)
+    r = client.post(f"/admin/users/{target.id}/unlock", data={"csrf_token": tok})
+    assert r.status_code == 200 and "Erreur système" in r.text and "/srv/secret" not in r.text

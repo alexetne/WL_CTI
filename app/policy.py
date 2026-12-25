@@ -10,6 +10,11 @@ from app.models import (AuditLog, Entry, Role, RolePermission, Scope, Team,
 from app.netutil import Network, format_network
 from app.timeutil import utcnow
 
+class AccessDenied(PermissionError):
+    """Refus RBAC/ABAC levé par les services. Les routes n'attrapent que celui-ci : une
+    PermissionError système (EACCES, un OSError) n'est jamais traduite en 403."""
+
+
 PERMISSIONS: tuple[str, ...] = (
     "entry.read", "entry.add", "entry.add_permanent",
     "entry.manage_own", "entry.manage_team", "entry.manage_all",

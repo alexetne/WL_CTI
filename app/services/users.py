@@ -26,7 +26,7 @@ _TEAM_FIELDS = ("name", "ttl_max_days", "can_permanent")
 
 def _require(actor: User, perm: str, what: str) -> None:
     if not policy.has(actor, perm):
-        raise PermissionError(f"Vous n'avez pas le droit de {what}.")
+        raise policy.AccessDenied(f"Vous n'avez pas le droit de {what}.")
 
 
 def _val(v):
@@ -101,9 +101,9 @@ def _tx(fn):
 
 def _can_admin(actor: User, user: User, what: str) -> None:
     if actor.id == user.id:
-        raise PermissionError(f"Vous ne pouvez pas {what} votre propre compte.")
+        raise policy.AccessDenied(f"Vous ne pouvez pas {what} votre propre compte.")
     if not policy.can_administer_user(actor, user):
-        raise PermissionError(f"Vous n'avez pas le droit de {what} ce compte.")
+        raise policy.AccessDenied(f"Vous n'avez pas le droit de {what} ce compte.")
 
 
 def _apply_fields(db: DbSession, actor: User, obj, fields: dict, allowed: tuple,
@@ -131,10 +131,10 @@ def create_user(db: DbSession, actor: User, *, email: str, name: str, role_id: i
     settings = settings or get_settings()
     _require(actor, "user.manage", "créer des comptes")
     if not policy.can_assign_role(actor, role_id):
-        raise PermissionError("Vous ne pouvez pas attribuer un rôle plus privilégié que le vôtre.")
+        raise policy.AccessDenied("Vous ne pouvez pas attribuer un rôle plus privilégié que le vôtre.")
     team_ids = list(dict.fromkeys(team_ids))
     if team_ids and not policy.has(actor, "team.manage"):
-        raise PermissionError("Vous n'avez pas le droit d'affecter des équipes.")
+        raise policy.AccessDenied("Vous n'avez pas le droit d'affecter des équipes.")
     email = email.strip().lower()
     if not email:
         raise ValueError("L'adresse e-mail est obligatoire.")
@@ -191,7 +191,7 @@ def set_role(db: DbSession, actor: User, user: User, role_id: int,
     if role is None:
         raise ValueError("Rôle inconnu.")
     if not policy.can_assign_role(actor, role.id):
-        raise PermissionError("Vous ne pouvez pas attribuer un rôle plus privilégié que le vôtre.")
+        raise policy.AccessDenied("Vous ne pouvez pas attribuer un rôle plus privilégié que le vôtre.")
     if role.id == user.role_id:
         return user
     if not policy.role_is_admin(db, role.id):
@@ -254,7 +254,7 @@ def reactivate(db: DbSession, actor: User, user: User, ip: str | None = None,
     settings = settings or get_settings()
     _can_admin(actor, user, "réactiver")
     if not policy.can_reactivate_user(actor, user):
-        raise PermissionError("Seul un administrateur peut réactiver un compte désactivé.")
+        raise policy.AccessDenied("Seul un administrateur peut réactiver un compte désactivé.")
     if user.state == "active":
         raise ValueError("Le compte est déjà actif.")
     now = utcnow()
@@ -367,7 +367,7 @@ def update_team(db: DbSession, actor: User, team: Team, *, ip: str | None = None
                 **fields) -> Team:
     _require(actor, "team.manage", "gérer les équipes")
     if not policy.can_update_team(actor, team, fields):
-        raise PermissionError("Vous ne pouvez pas élargir les droits de votre propre équipe.")
+        raise policy.AccessDenied("Vous ne pouvez pas élargir les droits de votre propre équipe.")
     _check_ttl(fields.get("ttl_max_days"))
     if "name" in fields:
         fields["name"] = fields["name"].strip()
@@ -383,7 +383,7 @@ def add_member(db: DbSession, actor: User, team: Team, user: User,
                ip: str | None = None) -> None:
     _require(actor, "team.manage", "gérer les équipes")
     if not policy.can_grant_to_self(actor, user_id=user.id):
-        raise PermissionError("Vous ne pouvez pas vous ajouter vous-même à une équipe.")
+        raise policy.AccessDenied("Vous ne pouvez pas vous ajouter vous-même à une équipe.")
     if db.get(TeamMember, (team.id, user.id)) is not None:
         raise ValueError(f"{user.email} est déjà membre de {team.name}.")
     db.add(TeamMember(team_id=team.id, user_id=user.id))
@@ -412,7 +412,7 @@ def add_scope(db: DbSession, actor: User, *, cidr: str, team_id: int | None = No
     if (team_id is None) == (user_id is None):
         raise ValueError("Un périmètre appartient à une équipe ou à un utilisateur, pas aux deux.")
     if not policy.can_grant_to_self(actor, user_id=user_id, team_id=team_id):
-        raise PermissionError("Vous ne pouvez pas vous ajouter un périmètre à vous-même.")
+        raise policy.AccessDenied("Vous ne pouvez pas vous ajouter un périmètre à vous-même.")
     owner = db.get(Team, team_id) if team_id is not None else db.get(User, user_id)
     if owner is None:
         raise ValueError("Propriétaire du périmètre inconnu.")
@@ -469,7 +469,7 @@ def create_role(db: DbSession, actor: User, name: str, perms, ip: str | None = N
         raise ValueError(f"Le rôle {name} existe déjà.")
     perms = _clean_perms(perms)
     if not policy.can_define_role(actor, None, set(perms)):
-        raise PermissionError("Vous ne pouvez pas accorder des permissions que vous n'avez pas.")
+        raise policy.AccessDenied("Vous ne pouvez pas accorder des permissions que vous n'avez pas.")
     role = Role(name=name, locked=False)
     db.add(role)
     db.flush()
@@ -490,7 +490,7 @@ def update_role(db: DbSession, actor: User, role: Role, *, name: str | None = No
     wanted = (set(_clean_perms(perms)) if perms is not None
               else policy._role_permissions(db, role.id))
     if not policy.can_define_role(actor, role, wanted):
-        raise PermissionError("Vous ne pouvez pas modifier ce rôle avec ces permissions.")
+        raise policy.AccessDenied("Vous ne pouvez pas modifier ce rôle avec ces permissions.")
     before, after = {}, {}
     if name is not None and name.strip() != role.name:
         name = name.strip()
@@ -528,7 +528,7 @@ def review_user(db: DbSession, reviewer: User, user: User, *, keep: bool,
                 ip: str | None = None, settings: Settings | None = None) -> User:
     settings = settings or get_settings()
     if not policy.can_review_user(reviewer, user):
-        raise PermissionError("Vous n'avez pas le droit de revoir ce compte.")
+        raise policy.AccessDenied("Vous n'avez pas le droit de revoir ce compte.")
     if user.state != "active":
         raise ValueError("Seul un compte actif peut être revu.")
     if not keep:

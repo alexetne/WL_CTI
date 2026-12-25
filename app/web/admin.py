@@ -3,12 +3,14 @@
 Règles de ce module (comme app/web/entries.py) :
 - Toute mutation passe par `app.services.users`, qui applique RBAC/ABAC, hiérarchie, règle du
   dernier admin et audit. Les routes ne modifient jamais d'objet ORM elles-mêmes.
-- `PermissionError` du service -> 403 ; `ValueError` -> message en français, page ou fragment
-  rendu en 200. Le bloc `try` n'entoure que l'appel du service (PermissionError est un OSError).
+- `policy.AccessDenied` du service -> 403 ; `ValueError` -> message en français, page ou
+  fragment rendu en 200 ; `OSError` (dont une PermissionError système) -> journalisé, message
+  générique. Le bloc `try` n'entoure que l'appel du service.
 - Verrou SQLite (BEGIN IMMEDIATE) : lecture, dicts simples, `commit()`, puis rendu.
 - Les mots de passe temporaires n'apparaissent que dans la réponse au POST (Cache-Control:
   no-store) : jamais dans une URL, l'audit, un mail, la session ou les journaux.
 """
+import logging
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import date, timedelta
@@ -27,6 +29,7 @@ from app.web.deps import client_ip, is_htmx, render, require, require_any
 from app.web.entries import page_context
 
 router = APIRouter()
+logger = logging.getLogger("app.web.admin")
 
 STATE_LABELS = {"active": "Actif", "suspended": "Suspendu", "disabled": "Désactivé"}
 
@@ -54,15 +57,19 @@ PERMISSION_LABELS = {
 # ------------------------------------------------------------------ utilitaires
 
 def _call(db, actor: User, call: Callable[[], object]) -> tuple[object, str]:
-    """Appelle un service : (résultat, "") ou (None, message) ; PermissionError -> 403."""
+    """Appelle un service : (résultat, "") ou (None, message) ; AccessDenied -> 403."""
     try:
         result = call()
-    except PermissionError as exc:
+    except policy.AccessDenied as exc:
         db.refresh(actor)  # le rollback du service l'a expiré ; la page d'erreur le relit
         db.commit()
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except ValueError as exc:
         return None, str(exc)
+    except OSError:
+        logger.exception("administration : erreur système")
+        db.rollback()
+        return None, "Erreur système : l'opération n'a pas pu aboutir."
     return result, ""
 
 

@@ -450,3 +450,36 @@ def test_too_many_lines_refused(db, setup):
     with pytest.raises(ValueError, match="Trop de lignes"):
         _add(db, user, _paste(svc.MAX_LINES + 1))
     assert db.query(Entry).count() == 0
+
+
+# --- refus journalisés -------------------------------------------------------
+
+def test_entry_action_refusals_are_audited(db, settings, setup, make_user, make_team):
+    import json
+    from app.policy import AccessDenied
+    team, user = setup
+    _add(db, user, "10.10.1.1")
+    _add(db, user, "10.10.1.2", kind="perm", ttl_days=None)
+    stranger = make_user(role="Responsable", teams=[make_team(scopes=["10.10.0.0/16"])])
+    temp, perm = _active(db, "10.10.1.1"), _active(db, "10.10.1.2")
+    with pytest.raises(AccessDenied):
+        svc.extend(db, stranger, temp, ttl_days=3, ip="192.0.2.1")
+    with pytest.raises(AccessDenied):
+        svc.confirm_review(db, stranger, perm, ip="192.0.2.1")
+    with pytest.raises(PermissionError):  # AccessDenied est une PermissionError
+        svc.remove(db, stranger, temp, "x", ip="192.0.2.1")
+    capped = make_user(role="Contributeur", teams=[make_team(scopes=["10.10.0.0/16"],
+                                                             ttl_max_days=2)])
+    mine = _add(db, capped, "10.10.1.3", ttl_days=1)[0]
+    assert mine.status == "added"
+    with pytest.raises(AccessDenied):
+        svc.extend(db, capped, _active(db, "10.10.1.3"), ttl_days=30, ip=None)
+    assert not db.in_transaction()
+    rows = db.query(AuditLog).filter_by(action=Actions.ENTRY_DENIED).order_by(AuditLog.id).all()
+    details = [json.loads(r.details) for r in rows]
+    assert [d["op"] for d in details] == ["extend", "review", "remove", "extend"]
+    assert all(d["reason"] for d in details)
+    assert [r.target for r in rows] == ["10.10.1.1", "10.10.1.2", "10.10.1.1", "10.10.1.3"]
+    assert rows[0].actor_id == stranger.id and rows[0].source_ip == "192.0.2.1"
+    assert "maximum" in details[3]["reason"]
+    assert _active(db, "10.10.1.1").status == "active"

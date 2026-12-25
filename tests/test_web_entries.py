@@ -378,3 +378,20 @@ def test_todo_for_correct_with_rights_snapshot(db, make_user, make_team):
     assert [e.value for e in p["expiring"]] == ["10.1.1.1"]
     assert [e.value for e in p["reviews"]] == ["10.1.1.2"]
     assert todo_for(db, outsider)["count"] == 0
+
+
+def test_os_permission_error_is_not_a_403(client, db, make_user, make_team, monkeypatch):
+    from app.services import entries as svc
+    u, _ = contributor(make_user, make_team)
+    tok = login(client, u)
+    e = entry(db, make_user, "10.10.1.1", author=u)
+
+    def eacces(*a, **k):
+        raise PermissionError(13, "Permission denied", "/srv/secret/whitelist.txt")
+    monkeypatch.setattr(svc.exporter, "reconcile", eacces)
+    r = client.post(f"/entries/{e.id}/remove", headers=hx(tok), data={"reason": "fini"})
+    assert r.status_code == 200 and "Erreur système" in r.text
+    assert "/srv/secret" not in r.text
+    r = client.post("/entries", headers=hx(tok),
+                    data={"values": "10.10.1.9", "ttl": "7", "reason": "x"})
+    assert r.status_code == 200 and "Erreur système" in r.text and "/srv/secret" not in r.text
