@@ -13,7 +13,7 @@ def _env_example_keys() -> set[str]:
         if m:
             keys.add(m.group(1).lower())
     # variable lue par docker compose seulement, pas par l'application
-    keys.discard("wl_host_output_dir")
+    keys -= {"wl_host_output_dir", "wl_uid", "wl_gid"}
     return keys
 
 

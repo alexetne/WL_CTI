@@ -3,12 +3,13 @@ services:
     build:
       context: .
       args:
-        UID: ${UID:-1000}
-        GID: ${GID:-1000}
+        UID: ${WL_UID:-1000}
+        GID: ${WL_GID:-1000}
     restart: unless-stopped
     env_file: .env
     ports:
-      - "8000:8000"
+      # Par défaut, joignable seulement depuis l'hôte (ou via caddy). Voir README pour l'ouvrir.
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
@@ -31,7 +32,8 @@ services:
     depends_on:
       - app
     networks:
-      - wl
+      wl:
+        ipv4_address: 172.28.0.10
 
 networks:
   wl:

@@ -23,7 +23,7 @@ curl -fs http://localhost:8000/healthz     # {"status":"ok"}
 - `WL_HOST_OUTPUT_DIR` : dossier de l'hôte monté sur `/out` (`WL_OUTPUT_DIR=/out` dans le conteneur). Commencer par un dossier de test.
 - `COOKIE_SECURE=true` impose HTTPS. Pour un essai en HTTP local uniquement, mettre `COOKIE_SECURE=false`.
 
-Le conteneur tourne sous l'utilisateur `wl` (UID/GID 1000 par défaut). Pour que `./data`, `./logs` et le dossier de sortie soient inscriptibles, construire avec les UID/GID du propriétaire des dossiers : `UID=$(id -u) GID=$(id -g) docker compose up -d --build` (ces variables sont des variables du shell, pas du `.env`).
+Le conteneur tourne sous l'utilisateur `wl` (UID/GID 1000 par défaut). Pour que `./data`, `./logs` et le dossier de sortie soient inscriptibles, renseigner dans `.env` `WL_UID` et `WL_GID` avec `id -u` et `id -g` de l'hôte (propriétaire de ces dossiers), puis reconstruire : `docker compose up -d --build`. (`UID` et `GID` sont réservées par le shell : ne pas les utiliser.)
 
 Les données sont dans `./data` (base `wl.db`, sauvegardes) et les journaux dans `./logs`.
 
@@ -108,7 +108,11 @@ Les cookies de session sont `Secure` par défaut : l'application doit être serv
 docker compose --profile tls up -d
 ```
 
-Caddy écoute sur 80 et 443 et relaie vers `app:8000`. Le réseau Compose est fixé à `172.28.0.0/24` : mettez `TRUSTED_PROXIES=172.28.0.0/24` pour que les IP clientes (journal, flux, verrouillage de connexion) soient les bonnes. Le port 8000 de l'application reste publié ; pour qu'il ne soit joignable que par Caddy, retirez la section `ports` du service `app` ou limitez-la à `127.0.0.1:8000:8000`. N'oubliez pas `APP_BASE_URL=https://...`.
+Caddy écoute sur 80 et 443 et relaie vers `app:8000`. Le réseau Compose est fixé à `172.28.0.0/24` et Caddy y a l'adresse fixe `172.28.0.10` : mettez `TRUSTED_PROXIES=172.28.0.10/32` (cette seule adresse, **pas** tout le sous-réseau) pour que les IP clientes (journal, flux, verrouillage de connexion) soient les bonnes. Ne faites pas confiance à `172.28.0.1` ni au sous-réseau entier : la passerelle du réseau est l'adresse d'où arrivent les connexions directes au port publié, et un client pourrait alors falsifier `X-Forwarded-For`. N'oubliez pas `APP_BASE_URL=https://...`.
+
+Par défaut, le port 8000 de l'application n'est publié que sur `127.0.0.1` : seuls l'hôte et Caddy y accèdent.
+
+**Sans Caddy, port 8000 exposé** (par exemple pour que le pare-feu lise le flux directement) : remplacez `"127.0.0.1:8000:8000"` par `"8000:8000"` dans `docker-compose.yml` (ou par `"<IP de l'hôte>:8000:8000"` pour une seule interface), laissez `TRUSTED_PROXIES` **vide** et utilisez `FEED_ALLOWED_IPS` avec l'IP réelle du pare-feu. N'exposez jamais le port 8000 en direct tout en renseignant `TRUSTED_PROXIES` avec une adresse que ce trafic direct peut avoir.
 
 ## Un seul worker
 
