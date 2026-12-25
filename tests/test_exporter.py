@@ -154,3 +154,134 @@ def test_write_atomic_cleans_temp_on_failure(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         exporter.write_atomic(tmp_path / "f.txt", "x\n")
     assert list(tmp_path.iterdir()) == []
+
+
+# ---- fix round 1 ----
+def test_guard_blocks_human_added_line_after_app_write(db, settings, make_user):
+    _entry(db, make_user(), "10.0.0.1")
+    reconcile(db, settings)
+    _target(settings).write_text("10.0.0.1\n9.9.9.9\n")
+    r = reconcile(db, settings)
+    assert r.status == "blocked"
+    assert _target(settings).read_text() == "10.0.0.1\n9.9.9.9\n"
+    assert get_state(db)["file.blocked_extra"] == ["9.9.9.9"]
+
+
+def test_crlf_and_blank_line_not_blocked(db, settings, make_user):
+    _entry(db, make_user(), "10.0.0.1")
+    reconcile(db, settings)
+    _target(settings).write_bytes(b"10.0.0.1\r\n\r\n")
+    assert reconcile(db, settings).status == "written"
+    assert _target(settings).read_text() == "10.0.0.1\n"
+
+
+def test_target_is_directory_fails(db, settings):
+    _target(settings).mkdir()
+    r = reconcile(db, settings)
+    assert r.status == "failed" and r.error
+
+
+def test_read_error_fails(db, settings, monkeypatch):
+    _target(settings).write_text("10.0.0.1\n")
+    real = type(_target(settings)).read_bytes
+
+    def bad(self):
+        if self.name == settings.wl_output_filename:
+            raise PermissionError("denied")
+        return real(self)
+    monkeypatch.setattr(type(_target(settings)), "read_bytes", bad)
+    r = reconcile(db, settings)
+    assert r.status == "failed" and "denied" in r.error
+    assert _target(settings).read_text() == "10.0.0.1\n"
+
+
+def test_blocked_logged_again_after_unblock_and_reblock(db, settings, make_user):
+    u = make_user()
+    _entry(db, u, "10.0.0.1")
+    _target(settings).write_text("1.2.3.4\n")
+    assert reconcile(db, settings).status == "blocked"
+    assert reconcile(db, settings, force=True).status == "written"
+    _target(settings).write_text("10.0.0.1\n5.5.5.5\n")
+    assert reconcile(db, settings).status == "blocked"
+    assert _count(db, Actions.FILE_BLOCKED) == 2
+
+
+def test_symlink_target_preserved(db, settings, make_user):
+    _entry(db, make_user(), "10.0.0.1")
+    real_dir = settings.wl_output_dir / "prod"
+    real_dir.mkdir()
+    real = real_dir / "list.txt"
+    real.write_text("")
+    _target(settings).symlink_to(real)
+    assert reconcile(db, settings).status == "written"
+    assert _target(settings).is_symlink()
+    assert real.read_text() == "10.0.0.1\n"
+    real.write_text("10.0.0.1\n7.7.7.7\n")
+    assert reconcile(db, settings).status == "blocked"  # le garde-fou lit le vrai fichier
+
+
+def test_dir_fsync_failure_is_best_effort(db, settings, make_user, monkeypatch):
+    import errno
+    import stat
+    u = make_user()
+    real = os.fsync
+
+    def fs(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "invalid")
+        return real(fd)
+    monkeypatch.setattr(exporter.os, "fsync", fs)
+    e = _entry(db, u, "10.0.0.1")
+    _entry(db, u, "10.0.0.2")
+    r = reconcile(db, settings)
+    assert r.status == "written"
+    assert get_state(db)["file.last_hash"] == r.sha256
+    e.status = "expired"
+    db.commit()
+    assert reconcile(db, settings).status == "written"
+
+
+def test_on_failure_exception_does_not_propagate(db, settings):
+    settings.wl_output_dir.rmdir()
+
+    def boom(*a):
+        raise RuntimeError("mail down")
+    r = reconcile(db, settings, on_failure=boom)
+    assert r.status == "failed"
+
+
+def test_blocked_extra_deduplicated_and_capped(db, settings):
+    lines = [f"10.{i // 250}.{i % 250}.1" for i in range(1100)]
+    _target(settings).write_text("\n".join(lines + lines[:5]) + "\n")
+    assert reconcile(db, settings).status == "blocked"
+    st = get_state(db)
+    assert len(st["file.blocked_extra"]) == 1000
+    assert st["file.blocked_extra_count"] == 1100
+
+
+def test_concurrent_reconcile_stays_consistent(db, settings, make_user):
+    import threading
+    from app import db as dbmod
+    u = make_user()
+    errors = []
+
+    def run():
+        s = dbmod.SessionLocal()
+        try:
+            for _ in range(10):
+                r = reconcile(s, settings)
+                if r.status in ("blocked", "failed"):
+                    errors.append(r)
+        finally:
+            s.close()
+
+    for i in range(15):
+        _entry(db, u, f"10.0.0.{i + 1}")
+        ts = [threading.Thread(target=run) for _ in range(3)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    assert not errors
+    reconcile(db, settings)
+    data = _target(settings).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == get_state(db)["file.last_hash"]
+    assert len(data.splitlines()) == 15

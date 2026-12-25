@@ -1,8 +1,11 @@
 """Export du fichier lu par le pare-feu : atomique, jamais écrasé à tort."""
 import hashlib
+import fcntl
 import json
+import logging
 import os
 import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,13 +20,16 @@ from app.models import AppState, Entry, User
 from app.netutil import render_file
 from app.timeutil import utcnow
 
+logger = logging.getLogger("app.exporter")
+_LOCK = threading.Lock()
+MAX_EXTRA = 1000
 _JSON_KEYS = {"file.blocked_extra"}
 _BOOL_KEYS = {"file.blocked"}
-_INT_KEYS = {"file.last_lines"}
+_INT_KEYS = {"file.last_lines", "file.blocked_extra_count"}
 _DATE_KEYS = {"file.last_written_at", "mail.last_ok_at", "feed.last_access_at"}
 STATE_KEYS = (
     "file.last_hash", "file.last_written_at", "file.last_lines", "file.last_error",
-    "file.blocked", "file.blocked_extra", "mail.last_ok_at", "mail.last_error",
+    "file.blocked", "file.blocked_extra", "file.blocked_extra_count", "mail.last_ok_at", "mail.last_error",
     "feed.last_access_at",
 )
 
@@ -70,11 +76,15 @@ def write_atomic(path: Path, content: str) -> None:
         except OSError:
             pass
         raise
-    dir_fd = os.open(path.parent, os.O_RDONLY)
+    # le fichier est déjà en place : le fsync du dossier est au mieux (certains montages réseau le refusent)
     try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as e:
+        logger.warning("fsync du dossier %s impossible : %s", path.parent, e)
 
 
 def _sha(data: bytes) -> str:
@@ -107,11 +117,29 @@ def _fail(db, settings, actor, on_failure, error, lines, sha) -> ExportResult:
         log_event(db, actor=actor, action=Actions.FILE_WRITE_FAILED, details={"error": error})
     db.commit()
     if on_failure is not None:
-        on_failure(db, settings, error)
+        try:
+            on_failure(db, settings, error)
+        except Exception:
+            logger.exception("on_failure a échoué")
     return ExportResult("failed", lines, sha, error)
 
 
 def reconcile(db: Session, settings: Settings, *, force: bool = False,
+              actor: User | None = None,
+              on_failure: Callable[[Session, Settings, str], None] | None = None,
+              ) -> ExportResult:
+    """Sérialisé dans le processus (verrou) et entre processus (flock hors du dossier pare-feu)."""
+    with _LOCK:
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        with open(settings.data_dir / "export.lock", "a") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                return _reconcile(db, settings, force=force, actor=actor, on_failure=on_failure)
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def _reconcile(db: Session, settings: Settings, *, force: bool = False,
               actor: User | None = None,
               on_failure: Callable[[Session, Settings, str], None] | None = None,
               ) -> ExportResult:
@@ -121,10 +149,16 @@ def reconcile(db: Session, settings: Settings, *, force: bool = False,
     sha = _sha(data)
     n_lines = len(content.splitlines())
     path = settings.wl_output_dir / settings.wl_output_filename
+    if path.is_symlink():
+        path = path.resolve()  # on écrit à côté du vrai fichier, le lien est conservé
 
     if not path.parent.is_dir():
         return _fail(db, settings, actor, on_failure,
                      f"dossier de sortie introuvable : {path.parent}", n_lines, sha)
+
+    if path.is_dir():
+        return _fail(db, settings, actor, on_failure,
+                     f"la cible est un dossier : {path}", n_lines, sha)
 
     current: bytes | None = None
     try:
@@ -138,6 +172,7 @@ def reconcile(db: Session, settings: Settings, *, force: bool = False,
         _set(db, "file.last_error", "")
         _set(db, "file.blocked", "false")
         _set(db, "file.blocked_extra", "[]")
+        _set(db, "file.blocked_extra_count", "0")
         _set(db, "file.last_hash", sha)
         _set(db, "file.last_lines", str(n_lines))
         db.commit()
@@ -146,12 +181,14 @@ def reconcile(db: Session, settings: Settings, *, force: bool = False,
     if current is not None and current.strip() and _sha(current) != _get(db, "file.last_hash"):
         known = set(active)
         text = current.decode("utf-8", errors="replace")
-        extra = [ln for ln in (x.strip() for x in text.splitlines()) if ln and ln not in known]
+        extra = list(dict.fromkeys(
+            ln for ln in (x.strip() for x in text.splitlines()) if ln and ln not in known))
         if extra:
             if not force:
                 was_blocked = _get(db, "file.blocked") == "true"
                 _set(db, "file.blocked", "true")
-                _set(db, "file.blocked_extra", json.dumps(extra))
+                _set(db, "file.blocked_extra", json.dumps(extra[:MAX_EXTRA]))
+                _set(db, "file.blocked_extra_count", str(len(extra)))
                 if not was_blocked:
                     log_event(db, actor=actor, action=Actions.FILE_BLOCKED,
                               details={"extra": extra[:50], "count": len(extra)})
@@ -173,6 +210,7 @@ def reconcile(db: Session, settings: Settings, *, force: bool = False,
     _set(db, "file.last_error", "")
     _set(db, "file.blocked", "false")
     _set(db, "file.blocked_extra", "[]")
+    _set(db, "file.blocked_extra_count", "0")
     log_event(db, actor=actor, action=Actions.FILE_WRITTEN,
               details={"lines": n_lines, "sha256": sha})
     db.commit()
