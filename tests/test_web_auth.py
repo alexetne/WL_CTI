@@ -2,7 +2,7 @@ import re
 from datetime import timedelta
 from types import SimpleNamespace
 
-from app.models import AuditLog, MailOutbox, ResetToken, Session, User
+from app.models import AppState, AuditLog, MailOutbox, ResetToken, Session, User
 from app.security import hash_password
 from app.services import users as users_svc
 from app.timeutil import utcnow
@@ -163,16 +163,16 @@ def test_password_change_revokes_other_sessions(client, db, make_user):
     login(client, u.email)
     other = TestClient(client.app)
     login(other, u.email)
-    csrf = session_row(db).csrf_token  # dernière session = celle de `other`
-    mine = [s for s in fresh(db, Session) if s.id != session_row(db).id][0]
+    mine, theirs = fresh(db, Session)
+    assert mine.csrf_token != theirs.csrf_token
     r = client.post("/account/password", data={
         "csrf_token": mine.csrf_token, "current_password": PW,
         "new_password": "Another-Pass-77", "confirm_password": "Another-Pass-77"},
         follow_redirects=False)
     assert r.status_code == 303
+    assert [s.revoked for s in fresh(db, Session)] == [False, True]
     assert client.get("/", follow_redirects=False).status_code == 200
     assert other.get("/", follow_redirects=False).status_code == 303
-    assert csrf != mine.csrf_token
 
 
 def test_forgot_same_response_and_reset_flow(client, db, make_user, settings):
@@ -190,7 +190,9 @@ def test_forgot_same_response_and_reset_flow(client, db, make_user, settings):
     assert client.get(f"/reset/{token}").status_code == 200
     bad = client.post(f"/reset/{token}", data={"new_password": "x", "confirm_password": "x"})
     assert bad.status_code == 400 and "nouveau lien" in bad.text
-    r = client.post("/forgot", data={"email": u.email})
+    db.query(AppState).delete()  # lève la limite d'un mail par compte et par 5 minutes
+    db.commit()
+    client.post("/forgot", data={"email": u.email})
     token = re.search(r"/reset/([\w-]+)", fresh(db, MailOutbox)[-1].body).group(1)
     ok = client.post(f"/reset/{token}", data={"new_password": "Brand-New-Pass-9",
                                               "confirm_password": "Brand-New-Pass-9"},
@@ -284,3 +286,175 @@ def test_static_served_and_secure_cookie(client, make_user, settings):
     u = mk(make_user)
     r = login(client, u.email)
     assert "Secure" in r.headers["set-cookie"]
+
+
+# ------------------------------------------------------------ fix round 1
+
+import sqlite3  # noqa: E402
+
+from app import db as dbmod  # noqa: E402
+from app.web.deps import RateLimiter  # noqa: E402
+
+
+def _probe(monkeypatch, settings, targets):
+    """Remplace verify/hash par des enveloppes qui tentent un BEGIN IMMEDIATE depuis une autre
+    connexion : réussit seulement si aucune transaction n'est ouverte côté application."""
+    results = []
+
+    def wrap(real):
+        def inner(*a, **k):
+            c = sqlite3.connect(settings.data_dir / "wl.db", timeout=0, isolation_level=None)
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute("ROLLBACK")
+                results.append(True)
+            except sqlite3.OperationalError:
+                results.append(False)
+            finally:
+                c.close()
+            return real(*a, **k)
+        return inner
+    for mod, name in targets:
+        monkeypatch.setattr(mod, name, wrap(getattr(mod, name)))
+    return results
+
+
+def test_login_argon_outside_transaction(client, make_user, settings, monkeypatch):
+    import app.web.auth as web_auth
+    u = mk(make_user)
+    res = _probe(monkeypatch, settings, [(web_auth, "verify_password")])
+    login(client, u.email, "mauvais")
+    login(client, "nobody@example.com", "x")
+    login(client, u.email)
+    assert res == [True, True, True]
+
+
+def test_password_change_argon_outside_transaction(client, db, make_user, settings, monkeypatch):
+    import app.security as sec
+    import app.web.auth as web_auth
+    u = mk(make_user)
+    login(client, u.email)
+    csrf = session_row(db).csrf_token
+    res = _probe(monkeypatch, settings, [(web_auth, "verify_password"), (sec, "verify_password"),
+                                         (web_auth, "hash_password")])
+    r = client.post("/account/password", data={
+        "csrf_token": csrf, "current_password": PW,
+        "new_password": "Another-Pass-77", "confirm_password": "Another-Pass-77"},
+        follow_redirects=False)
+    assert r.status_code == 303
+    assert len(res) >= 3 and all(res)
+
+
+def test_reset_argon_outside_transaction(client, db, make_user, settings, monkeypatch):
+    import app.security as sec
+    import app.web.auth as web_auth
+    from app.security import create_reset_token
+    u = mk(make_user)
+    token = create_reset_token(db, u, settings)
+    db.commit()
+    res = _probe(monkeypatch, settings, [(sec, "verify_password"), (web_auth, "hash_password")])
+    r = client.post(f"/reset/{token}", data={"new_password": "Brand-New-Pass-9",
+                                             "confirm_password": "Brand-New-Pass-9"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    assert len(res) >= 2 and all(res)
+
+
+def test_unknown_email_runs_one_dummy_verify(client, monkeypatch):
+    import app.web.auth as web_auth
+    calls = []
+    real = web_auth.verify_password
+    monkeypatch.setattr(web_auth, "verify_password",
+                        lambda h, p: calls.append(h) or real(h, p))
+    login(client, "nobody@example.com", "x")
+    assert calls == [web_auth._DUMMY_HASH]
+
+
+def test_login_bucket_counts_failures_only(client, make_user):
+    u = mk(make_user)
+    for _ in range(25):
+        assert login(client, u.email).status_code == 303
+
+
+def test_forgot_and_reset_rate_limited(client):
+    for _ in range(20):
+        assert client.post("/forgot", data={"email": "a@example.com"}).status_code == 200
+    assert client.post("/forgot", data={"email": "a@example.com"}).status_code == 429
+    bad = {"new_password": "x", "confirm_password": "y"}
+    for _ in range(20):
+        assert client.post("/reset/tok", data=bad).status_code == 400
+    assert client.post("/reset/tok", data=bad).status_code == 429
+
+
+def test_reset_revokes_sessions_and_unlocks(client, db, make_user, settings):
+    from app.security import create_reset_token
+    u = mk(make_user, failed_logins=3, locked_until=utcnow() + timedelta(minutes=10))
+    token = create_reset_token(db, u, settings)
+    db.add(Session(id="s1", user_id=u.id, csrf_token="c"))
+    db.commit()
+    r = client.post(f"/reset/{token}", data={"new_password": "Brand-New-Pass-9",
+                                             "confirm_password": "Brand-New-Pass-9"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    row = fresh(db, User, id=u.id)[0]
+    assert row.failed_logins == 0 and row.locked_until is None
+    assert fresh(db, Session, id="s1")[0].revoked is True
+
+
+def test_origin_and_fetch_site_rejected(client, make_user):
+    u = mk(make_user)
+    for path in ("/login", "/forgot", "/reset/tok"):
+        for hdr in ({"Origin": "http://evil.example"}, {"Origin": "null"},
+                    {"Sec-Fetch-Site": "cross-site"}):
+            r = client.post(path, data={"email": u.email, "password": PW}, headers=hdr)
+            assert r.status_code == 403, (path, hdr)
+    ok = client.post("/login", data={"email": u.email, "password": PW},
+                     headers={"Origin": "http://localhost:8000", "Sec-Fetch-Site": "same-origin"},
+                     follow_redirects=False)
+    assert ok.status_code == 303
+
+
+def test_forgot_audits_both_branches_and_throttles(client, db, make_user):
+    u = mk(make_user)
+    client.post("/forgot", data={"email": "nobody@example.com"})
+    client.post("/forgot", data={"email": u.email})
+    client.post("/forgot", data={"email": u.email})
+    rows = [a for a in fresh(db, AuditLog) if a.action == "auth.password_reset_requested"]
+    assert len(rows) == 3
+    assert '"known": false' in rows[0].details and '"known": true' in rows[1].details
+    assert len(fresh(db, MailOutbox)) == 1
+
+
+def test_rate_limiter_bounds():
+    rl = RateLimiter(limit=2, window_seconds=300, max_keys=3)
+    assert rl.allow("a") and rl.allow("a") and not rl.allow("a")
+    for k in "bcd":
+        rl.allow(k)
+    assert len(rl._hits) == 3 and "a" not in rl._hits  # le plus ancien est évincé
+    from app.web.deps import ip_key
+    assert ip_key("2001:db8:1:2:aaaa::1") == ip_key("2001:db8:1:2:bbbb::9")
+    assert ip_key("2001:db8:1:3::1") != ip_key("2001:db8:1:2::1")
+    assert ip_key("1.2.3.4") == "1.2.3.4" and ip_key("testclient") == "testclient"
+
+
+def test_xff_strips_port_and_brackets(settings):
+    settings.trusted_proxies = ["10.0.0.0/8"]
+    assert client_ip(_req("10.1.1.1", "1.2.3.4:5555"), settings) == "1.2.3.4"
+    assert client_ip(_req("10.1.1.1", "[2001:db8::1]:443, 10.2.2.2"), settings) == "2001:db8::1"
+    assert client_ip(_req("10.1.1.1", "[2001:db8::2]"), settings) == "2001:db8::2"
+
+
+def test_htmx_errors_and_nav(client, db, make_user):
+    from fastapi import Depends, Request
+    from app.web.deps import current_user, require
+    def nav_route(request: Request, u=Depends(current_user)):
+        return request.state.nav
+    client.app.add_api_route("/_nav", nav_route)
+    client.app.add_api_route("/_adm", lambda u=Depends(require("user.manage")): "ok")
+    u = mk(make_user, role="Lecteur")
+    login(client, u.email)
+    nav = client.get("/_nav").json()
+    assert nav["entry.read"] is True and nav["user.manage"] is False
+    r = client.get("/_adm", headers={"HX-Request": "true"})
+    assert r.status_code == 403 and r.headers["HX-Retarget"] == "#banners"
+    assert "Vous n" in r.text and "<html" not in r.text

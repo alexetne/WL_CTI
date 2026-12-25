@@ -4,7 +4,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from markupsafe import escape
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -15,7 +16,7 @@ from app.db import SessionLocal, init_db
 from app.policy import seed_roles
 from app.services import users
 from app.web import auth as auth_web
-from app.web.deps import render
+from app.web.deps import is_htmx, render
 
 logger = logging.getLogger("app.main")
 
@@ -64,17 +65,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException):
-        headers = getattr(exc, "headers", None) or {}
-        if 300 <= exc.status_code < 400:
+        headers = dict(getattr(exc, "headers", None) or {})
+        if 300 <= exc.status_code < 400 or (is_htmx(request) and exc.status_code == 401):
             return Response(status_code=exc.status_code, headers=headers)
-        wants_json = "application/json" in request.headers.get("accept", "")
-        if wants_json or request.headers.get("HX-Request") or exc.status_code == 401:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
-                                headers=headers)
         messages = {403: "Accès refusé.", 404: "Page introuvable."}
         message = exc.detail if exc.status_code == 403 else messages.get(exc.status_code, "Erreur.")
-        return render(request, "error.html", {"status": exc.status_code, "message": message},
+        if is_htmx(request):
+            # fragment affiché dans #banners (htmx est configuré pour échanger les 403/404)
+            headers.update({"HX-Retarget": "#banners", "HX-Reswap": "innerHTML"})
+            return HTMLResponse(f'<div class="banner error" role="alert">{escape(message)}</div>',
+                                status_code=exc.status_code, headers=headers)
+        if "application/json" in request.headers.get("accept", ""):
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                headers=headers)
+        resp = render(request, "error.html", {"status": exc.status_code, "message": message},
                       status_code=exc.status_code)
+        for k, v in headers.items():
+            resp.headers[k] = v
+        return resp
 
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
     app.include_router(auth_web.router)

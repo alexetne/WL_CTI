@@ -8,8 +8,9 @@ import hmac
 import ipaddress
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -26,6 +27,8 @@ from app.timeutil import utcnow
 COOKIE_NAME = "wl_session"
 LAST_SEEN_THROTTLE_SECONDS = 60
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+NAV_PERMISSIONS = ("entry.read", "log.read_own", "log.read_team", "log.read_all", "user.manage",
+                   "team.manage", "role.manage", "review.users", "system.status")
 FORCED_CHANGE_PATHS = ("/account/password", "/logout")
 GENERIC_LOGIN_ERROR = "Identifiants invalides ou compte indisponible."
 
@@ -51,8 +54,14 @@ def is_htmx(request: Request) -> bool:
 # --------------------------------------------------------------------- IP client
 
 def _ip_or_none(value: str):
+    """Adresse IP d'un saut XFF ; accepte « ip:port », « [ipv6] » et « [ipv6]:port »."""
+    value = value.strip()
+    if value.startswith("["):
+        value = value[1:].split("]", 1)[0]
+    elif value.count(":") == 1:
+        value = value.split(":", 1)[0]
     try:
-        return ipaddress.ip_address(value.strip())
+        return ipaddress.ip_address(value)
     except ValueError:
         return None
 
@@ -85,28 +94,68 @@ def client_ip(request: Request, settings: Settings) -> str:
 
 # ------------------------------------------------------------- limite par IP
 
-class RateLimiter:
-    """Fenêtre glissante en mémoire (un seul processus)."""
+def ip_key(ip: str) -> str:
+    """Clé de limitation : les clients IPv6 sont regroupés par /64."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6:
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return str(addr)
 
-    def __init__(self, limit: int = 20, window_seconds: int = 300):
+
+class RateLimiter:
+    """Fenêtre glissante en mémoire (un seul processus), bornée à `max_keys` clés
+    (la plus ancienne est évincée) avec un nettoyage périodique des clés expirées."""
+
+    CLEANUP_EVERY = 500
+
+    def __init__(self, limit: int = 20, window_seconds: int = 300, max_keys: int = 10000):
         self.limit = limit
         self.window = window_seconds
-        self._hits: dict[str, deque] = {}
+        self.max_keys = max_keys
+        self._hits: OrderedDict[str, deque] = OrderedDict()
         self._lock = threading.Lock()
+        self._calls = 0
 
-    def allow(self, key: str) -> bool:
+    def _prune(self, key: str, now: float) -> deque:
+        q = self._hits.get(key)
+        if q is None:
+            return deque()
+        while q and now - q[0] > self.window:
+            q.popleft()
+        return q
+
+    def _tick(self, now: float) -> None:
+        self._calls += 1
+        if self._calls % self.CLEANUP_EVERY == 0:
+            for k in [k for k, v in self._hits.items() if not v or now - v[-1] > self.window]:
+                del self._hits[k]
+
+    def blocked(self, key: str) -> bool:
+        """Limite atteinte ? (ne compte pas d'essai)"""
         now = time.monotonic()
         with self._lock:
-            q = self._hits.setdefault(key, deque())
-            while q and now - q[0] > self.window:
-                q.popleft()
-            if len(q) >= self.limit:
-                return False
+            self._tick(now)
+            return len(self._prune(key, now)) >= self.limit
+
+    def hit(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            q = self._prune(key, now)
             q.append(now)
-            if len(self._hits) > 10000:  # borne la mémoire
-                for k in [k for k, v in self._hits.items() if not v or now - v[-1] > self.window]:
-                    del self._hits[k]
-            return True
+            self._hits[key] = q
+            self._hits.move_to_end(key)
+            while len(self._hits) > self.max_keys:
+                self._hits.popitem(last=False)
+
+    def allow(self, key: str) -> bool:
+        """Compte l'essai et dit s'il est permis."""
+        if self.blocked(key):
+            return False
+        self.hit(key)
+        return True
 
     def reset(self) -> None:
         with self._lock:
@@ -116,11 +165,44 @@ class RateLimiter:
 rate_limiter = RateLimiter()
 
 
+# ------------------------------------------- garde d'origine (POST sans session)
+
+def _origin_of(url: str) -> str:
+    p = urlsplit(url)
+    host = (p.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = p.port
+    if port is None or (p.scheme, port) in (("http", 80), ("https", 443)):
+        return f"{p.scheme}://{host}"
+    return f"{p.scheme}://{host}:{port}"
+
+
+def origin_guard(request: Request, settings: Settings = Depends(get_settings)) -> None:
+    """Pour /login, /forgot et /reset/* (pas de session, donc pas de jeton CSRF) : refuse un POST
+    dont l'en-tête Origin n'est pas celui de APP_BASE_URL, ou venant d'un autre site."""
+    if request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+        raise HTTPException(status_code=403, detail="Requête inter-sites refusée.")
+    origin = request.headers.get("Origin")
+    if origin is not None:
+        try:
+            same = _origin_of(origin) == _origin_of(settings.app_base_url)
+        except ValueError:
+            same = False
+        if not same:
+            raise HTTPException(status_code=403, detail="Origine de la requête refusée.")
+
+
 # ------------------------------------------------------------------ rendu
 
 def render(request: Request, name: str, ctx: dict | None = None, status_code: int = 200):
+    """Rend un gabarit avec `user`, `csrf_token` et `nav` (booléens de permissions, voir
+    NAV_PERMISSIONS). Les gabarits rendus par le gestionnaire d'erreurs n'ont que
+    `request.state.user` avec ses attributs scalaires déjà chargés : aucun chargement
+    paresseux (relations, permissions) ni requête n'y est permis."""
     context = {
         "user": getattr(request.state, "user", None),
+        "nav": getattr(request.state, "nav", {}),
         "csrf_token": getattr(request.state, "csrf_token", ""),
         "flash": None,
     }
@@ -137,7 +219,7 @@ def _deny(request: Request, to: str = "/login") -> HTTPException:
 
 
 def _load_session(request: Request, db, settings: Settings):
-    """Retourne (user, session, changement_de_mot_de_passe_requis) ; termine la transaction."""
+    """Retourne (user, session, changement_requis, permissions) ; termine la transaction."""
     try:
         raw = request.cookies.get(COOKIE_NAME)
         if not raw:
@@ -155,8 +237,9 @@ def _load_session(request: Request, db, settings: Settings):
         if idle >= LAST_SEEN_THROTTLE_SECONDS:
             sess.last_seen_at = now
         forced = bool(user.must_change_password) or password_expired(user, settings)
+        perms = policy.permissions_of(user)
         db.commit()
-        return user, sess, forced
+        return user, sess, forced, perms
     except BaseException:
         db.rollback()
         raise
@@ -177,7 +260,12 @@ async def _submitted_csrf(request: Request) -> str:
 
 async def current_user(request: Request, db=Depends(get_db),
                        settings: Settings = Depends(get_settings)) -> User:
-    user, sess, forced = await run_in_threadpool(_load_session, request, db, settings)
+    """Utilisateur authentifié (session serveur, inactivité, état du compte, CSRF, changement
+    de mot de passe forcé). Termine toujours sa transaction et pose sur `request.state` :
+    `user` (attributs scalaires chargés, utilisable après la fermeture de la session),
+    `session`, `csrf_token` et `nav` (dict de booléens, clés = NAV_PERMISSIONS)."""
+    user, sess, forced, perms = await run_in_threadpool(_load_session, request, db, settings)
+    request.state.nav = {p: p in perms for p in NAV_PERMISSIONS}
     request.state.user = user
     request.state.session = sess
     request.state.csrf_token = sess.csrf_token

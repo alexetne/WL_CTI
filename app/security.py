@@ -26,7 +26,7 @@ def verify_password(hash_: str, pw: str) -> bool:
         return False
 
 
-def _recent_hashes(db, user: User, settings) -> list[str]:
+def recent_hashes(db, user: User, settings) -> list[str]:
     """Hash courant + historique : les `password_history` derniers mots de passe."""
     n = settings.password_history
     if n <= 0:
@@ -39,26 +39,36 @@ def _recent_hashes(db, user: User, settings) -> list[str]:
     return hashes
 
 
-def check_password_policy(db, user: User | None, pw: str, settings) -> list[str]:
+def password_policy_errors(email: str | None, pw: str, hashes: list[str], settings) -> list[str]:
+    """Règles de mot de passe sans accès base : les `hashes` (voir `recent_hashes`) sont lus
+    avant, pour que les vérifications argon2 se fassent hors de toute transaction."""
     errors = []
     if len(pw) < settings.password_min_length:
         errors.append(
             f"Le mot de passe doit contenir au moins {settings.password_min_length} caractères.")
-    if user is not None:
-        if pw.strip().lower() == user.email:
+    if email is not None:
+        if pw.strip().lower() == email:
             errors.append("Le mot de passe ne doit pas être égal à l'adresse e-mail.")
-        if user.id is not None and any(
-                verify_password(h, pw) for h in _recent_hashes(db, user, settings)):
+        if any(verify_password(h, pw) for h in hashes):
             errors.append(
                 f"Le mot de passe doit être différent des {settings.password_history} derniers utilisés.")
     return errors
 
 
+def check_password_policy(db, user: User | None, pw: str, settings) -> list[str]:
+    hashes = []
+    if user is not None and user.id is not None:
+        hashes = recent_hashes(db, user, settings)
+    return password_policy_errors(user.email if user is not None else None, pw, hashes, settings)
+
+
 def set_password(db, user: User, pw: str, *, must_change: bool,
                  settings: Settings | None = None,
-                 keep_session_id: str | None = None) -> None:
+                 keep_session_id: str | None = None,
+                 new_hash: str | None = None) -> None:
+    """`new_hash` : hash calculé à l'avance (hors transaction) ; sinon calculé ici."""
     keep = max((settings or get_settings()).password_history, 1)
-    h = hash_password(pw)
+    h = new_hash or hash_password(pw)
     now = utcnow()
     user.password_hash = h
     user.password_changed_at = now
