@@ -21,6 +21,13 @@ from app.web.deps import is_htmx, render
 logger = logging.getLogger("app.main")
 
 
+def warn_config(s: Settings) -> None:
+    if s.cookie_secure and s.app_base_url.rstrip("/") == Settings.model_fields["app_base_url"].default:
+        logger.warning("APP_BASE_URL a encore sa valeur par défaut (%s) alors que COOKIE_SECURE "
+                       "est actif : le garde d'origine rejettera les navigateurs. "
+                       "Renseignez APP_BASE_URL.", s.app_base_url)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     if settings is not None:
         config.set_settings(settings)
@@ -28,6 +35,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         s = config.get_settings()
+        warn_config(s)
         s.data_dir.mkdir(parents=True, exist_ok=True)
         init_db(f"sqlite:///{s.data_dir / 'wl.db'}")
         db = SessionLocal()
@@ -65,13 +73,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException):
+        """Règle pour les tâches suivantes : 403/404 seulement via HTTPException ; erreurs de
+        validation HTMX renvoyées en 200 avec fragment. (app.js n'autorise l'échange d'une
+        réponse 4xx que si elle porte HX-Retarget, ce que fait ce gestionnaire.)"""
         headers = dict(getattr(exc, "headers", None) or {})
         if 300 <= exc.status_code < 400 or (is_htmx(request) and exc.status_code == 401):
             return Response(status_code=exc.status_code, headers=headers)
         messages = {403: "Accès refusé.", 404: "Page introuvable."}
         message = exc.detail if exc.status_code == 403 else messages.get(exc.status_code, "Erreur.")
         if is_htmx(request):
-            # fragment affiché dans #banners (htmx est configuré pour échanger les 403/404)
+            # fragment affiché dans #banners (app.js autorise l'échange de cette réponse 4xx)
             headers.update({"HX-Retarget": "#banners", "HX-Reswap": "innerHTML"})
             return HTMLResponse(f'<div class="banner error" role="alert">{escape(message)}</div>',
                                 status_code=exc.status_code, headers=headers)

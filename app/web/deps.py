@@ -150,6 +150,28 @@ class RateLimiter:
             while len(self._hits) > self.max_keys:
                 self._hits.popitem(last=False)
 
+    def try_acquire(self, key: str) -> bool:
+        """Réserve atomiquement un essai ; False si la limite est atteinte."""
+        now = time.monotonic()
+        with self._lock:
+            self._tick(now)
+            q = self._prune(key, now)
+            if len(q) >= self.limit:
+                return False
+            q.append(now)
+            self._hits[key] = q
+            self._hits.move_to_end(key)
+            while len(self._hits) > self.max_keys:
+                self._hits.popitem(last=False)
+            return True
+
+    def refund(self, key: str) -> None:
+        """Rend un essai réservé (connexion réussie)."""
+        with self._lock:
+            q = self._hits.get(key)
+            if q:
+                q.pop()
+
     def allow(self, key: str) -> bool:
         """Compte l'essai et dit s'il est permis."""
         if self.blocked(key):

@@ -458,3 +458,71 @@ def test_htmx_errors_and_nav(client, db, make_user):
     r = client.get("/_adm", headers={"HX-Request": "true"})
     assert r.status_code == 403 and r.headers["HX-Retarget"] == "#banners"
     assert "Vous n" in r.text and "<html" not in r.text
+
+
+# ------------------------------------------------------------ fix round 2
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+def test_argon2_concurrency_bounded(monkeypatch):
+    import app.security as sec
+    lock = threading.Lock()
+    state = {"now": 0, "peak": 0}
+
+    def enter():
+        with lock:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+        time.sleep(0.05)
+        with lock:
+            state["now"] -= 1
+
+    class FakeHasher:
+        def verify(self, h, pw):
+            enter()
+            return True
+
+        def hash(self, pw):
+            enter()
+            return "h"
+
+    monkeypatch.setattr(sec, "_ph", FakeHasher())
+    ts = [threading.Thread(target=(sec.verify_password, sec.hash_password)[i % 2],
+                           args=(("h", "p") if i % 2 == 0 else ("p",))) for i in range(24)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert 1 <= state["peak"] <= 4
+
+
+def test_login_burst_cannot_exceed_limit(client):
+    codes = []
+
+    def go():
+        codes.append(login(client, "nobody@example.com", "x").status_code)
+
+    ts = [threading.Thread(target=go) for _ in range(30)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted(codes) == [401] * 20 + [429] * 10
+
+
+def test_rate_limiter_acquire_refund():
+    rl = RateLimiter(limit=2)
+    assert rl.try_acquire("k") and rl.try_acquire("k") and not rl.try_acquire("k")
+    rl.refund("k")
+    assert rl.try_acquire("k")
+
+
+def test_startup_warning_default_base_url(caplog):
+    from app.config import Settings
+    from app.main import warn_config
+    with caplog.at_level("WARNING", logger="app.main"):
+        warn_config(Settings(_env_file=None, cookie_secure=True))
+    assert "APP_BASE_URL" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="app.main"):
+        warn_config(Settings(_env_file=None, cookie_secure=True,
+                             app_base_url="https://wl.example.org"))
+    assert caplog.text == ""

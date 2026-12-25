@@ -66,9 +66,11 @@ def login_form(request: Request):
 def login(request: Request, email: str = Form(""), password: str = Form(""),
           db=Depends(get_db), settings: Settings = Depends(get_settings)):
     ip = client_ip(request, settings)
-    # seuls les ÉCHECS comptent : des connexions réussies derrière un NAT ne bloquent personne
+    # essai réservé avant argon2 (une rafale ne peut pas dépasser la limite) puis rendu en cas
+    # de succès : seuls les ÉCHECS comptent, des connexions réussies derrière un NAT ne
+    # bloquent personne
     bucket = f"login:{ip_key(ip)}"
-    if rate_limiter.blocked(bucket):
+    if not rate_limiter.try_acquire(bucket):
         return _too_many(request)
     email = email.strip().lower()
 
@@ -99,7 +101,6 @@ def login(request: Request, email: str = Form(""), password: str = Form(""),
         reason = "bad_password"
 
     if reason is not None:
-        rate_limiter.hit(bucket)
         details = {"reason": reason}
         if user is None:
             details["email"] = email[:254]
@@ -130,6 +131,7 @@ def login(request: Request, email: str = Form(""), password: str = Form(""),
     user.last_login_at = now
     log_event(db, actor=user, action=Actions.AUTH_LOGIN, target=user.email, ip=ip)
     db.commit()
+    rate_limiter.refund(bucket)
     resp = _see_other("/")
     resp.set_cookie(COOKIE_NAME, token, httponly=True, samesite="lax",
                     secure=settings.cookie_secure, path="/")

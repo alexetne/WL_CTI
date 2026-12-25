@@ -1,6 +1,7 @@
 import hashlib
 import secrets
 import string
+import threading
 from datetime import timedelta
 
 from argon2 import PasswordHasher
@@ -13,15 +14,19 @@ from app.models import PasswordHistory, ResetToken, Session, User
 from app.timeutil import utcnow
 
 _ph = PasswordHasher()
+# argon2 (64 Mio par appel) : au plus 4 calculs simultanés, quel que soit le nombre de requêtes
+_argon_slots = threading.BoundedSemaphore(4)
 
 
 def hash_password(pw: str) -> str:
-    return _ph.hash(pw)
+    with _argon_slots:
+        return _ph.hash(pw)
 
 
 def verify_password(hash_: str, pw: str) -> bool:
     try:
-        return _ph.verify(hash_, pw)
+        with _argon_slots:
+            return _ph.verify(hash_, pw)
     except (VerificationError, InvalidHashError):
         return False
 
