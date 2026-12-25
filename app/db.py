@@ -43,6 +43,8 @@ def get_db():
     try:
         yield session
     finally:
+        # BEGIN IMMEDIATE : toute lecture tient le verrou d'écriture, on le libère toujours
+        session.rollback()
         session.close()
 
 

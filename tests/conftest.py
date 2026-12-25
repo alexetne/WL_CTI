@@ -81,3 +81,11 @@ def make_user(db):
         db.commit()
         return u
     return _make
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter():
+    from app.web.deps import rate_limiter
+    rate_limiter.reset()
+    yield
+    rate_limiter.reset()
