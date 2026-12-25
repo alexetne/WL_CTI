@@ -29,6 +29,8 @@ def format_network(net: Network) -> str:
 
 def normalize(raw: str) -> tuple[str, Network, bool]:
     stripped = raw.strip()
+    if "%" in stripped:
+        raise ValueError(f"identifiant de zone non autorisé : {stripped}")
     net = ipaddress.ip_network(stripped, strict=False)
     value = format_network(net)
     return value, net, value != stripped
@@ -54,7 +56,7 @@ def analyze(net: Network, existing: list[Network], warn_v4: int, warn_v6: int) -
     )
     if special:
         warns.append(Warn("SPECIAL", f"{value} est une plage spéciale (défaut, loopback, multicast, link-local ou réservée)."))
-    elif net.prefixlen < (warn_v4 if net.version == 4 else warn_v6):
+    if net.prefixlen != 0 and net.prefixlen < (warn_v4 if net.version == 4 else warn_v6):
         warns.append(Warn("BROAD", f"{value} est un réseau très large (préfixe /{net.prefixlen})."))
     return warns
 

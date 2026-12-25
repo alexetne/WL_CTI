@@ -30,6 +30,15 @@ def test_ipv6_compressed():
     assert normalize("2001:DB8:0:0::1/128")[0] == "2001:db8::1"
 
 
+def test_zone_id_rejected():
+    pytest.raises(ValueError, normalize, "fe80::1%eth0")
+
+
+def test_special_and_broad_together():
+    assert codes(analyze(net("127.0.0.0/8"), [], 16, 48)) == ["SPECIAL", "BROAD"]
+    assert codes(analyze(net("224.0.0.0/4"), [], 16, 48)) == ["SPECIAL", "BROAD"]
+
+
 def test_invalid():
     pytest.raises(ValueError, normalize, "10.300.1.1")
     pytest.raises(ValueError, normalize, "hello")
