@@ -7,6 +7,7 @@ from sqlalchemy import select
 from app import policy
 from app.audit import Actions, log_event
 from app.models import AuditLog, Session
+from app.security import session_handle
 from app.timeutil import utcnow
 from app.web.logs import csv_cell
 from tests.test_web_entries import fresh, login, mk
@@ -174,21 +175,26 @@ def test_account_revoke_other_session_and_current(client, db, make_user):
     db.commit()
     h = {"X-CSRF-Token": tok}
     # session d'un autre : 404 et rien de révoqué
-    assert client.post("/account/sessions/revoke", data={"session_id": theirs.id},
+    assert client.post("/account/sessions/revoke", data={"handle": session_handle(theirs.id)},
                        headers=h).status_code == 404
-    assert client.post("/account/sessions/revoke", data={"session_id": "zz"},
+    assert client.post("/account/sessions/revoke", data={"handle": "zz"},
                        headers=h).status_code == 404
     assert fresh(db, Session, id=theirs.id)[0].revoked is False
     # une autre session de soi
-    r = client.post("/account/sessions/revoke", data={"session_id": mine.id}, headers=h,
+    r = client.post("/account/sessions/revoke", data={"handle": session_handle(mine.id)}, headers=h,
                     follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/account"
     assert fresh(db, Session, id=mine.id)[0].revoked is True
     audit = fresh(db, AuditLog, action=Actions.USER_SESSION_REVOKED)
     assert len(audit) == 1 and audit[0].actor_id == u.id
+    assert "9.9.9.9" in audit[0].details and "session_created_at" in audit[0].details
+    assert session_handle(mine.id) not in audit[0].details
+    assert fresh(db, Session, id=mine.id)[0].revoked  # déjà révoquée : 404
+    assert client.post("/account/sessions/revoke", data={"handle": session_handle(mine.id)},
+                       headers=h).status_code == 404
     # la session courante : déconnexion
     cur = next(s for s in fresh(db, Session, user_id=u.id) if not s.revoked)
-    r = client.post("/account/sessions/revoke", data={"session_id": cur.id}, headers=h,
+    r = client.post("/account/sessions/revoke", data={"handle": session_handle(cur.id)}, headers=h,
                     follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/login"
     assert client.get("/account", follow_redirects=False).status_code == 303
@@ -200,4 +206,14 @@ def test_revoke_requires_csrf(client, db, make_user):
     s = Session(id="d" * 64, user_id=u.id, csrf_token="x")
     db.add(s)
     db.commit()
-    assert client.post("/account/sessions/revoke", data={"session_id": s.id}).status_code == 403
+    assert client.post("/account/sessions/revoke", data={"handle": session_handle(s.id)}).status_code == 403
+
+
+def test_account_html_never_exposes_session_hash_or_token(client, db, make_user):
+    u = mk(make_user)
+    login(client, u)
+    raw = client.cookies.get("wl_session")
+    cur = fresh(db, Session, user_id=u.id)[0]
+    html = client.get("/account").text
+    assert cur.id not in html and raw not in html
+    assert session_handle(cur.id) in html

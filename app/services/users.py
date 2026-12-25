@@ -1,5 +1,6 @@
 """Service des comptes, équipes, rôles et cycle de vie (suspensions, revues, démarrage)."""
 import functools
+import hmac
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -316,16 +317,24 @@ def revoke_sessions(db: DbSession, actor: User, user: User, ip: str | None = Non
 
 
 @_tx
-def revoke_own_session(db: DbSession, user: User, session_id: str, ip: str | None = None) -> None:
-    """Révoque une session de `user`. LookupError si elle n'existe pas, est déjà révoquée ou
-    appartient à un autre (même réponse : on ne révèle pas l'existence)."""
-    sess = db.get(Session, session_id)
-    if sess is None or sess.user_id != user.id or sess.revoked:
+def revoke_own_session(db: DbSession, user: User, handle: str, ip: str | None = None) -> str:
+    """Révoque la session de `user` désignée par son identifiant opaque (`security.session_handle`)
+    et renvoie l'id de cette session. LookupError si inconnu, déjà révoquée ou à un autre
+    (même réponse : on ne révèle pas l'existence). Seules les sessions de `user` sont parcourues."""
+    settings = get_settings()
+    for sess in db.scalars(select(Session).where(Session.user_id == user.id,
+                                                 Session.revoked.is_(False))):
+        if hmac.compare_digest(security.session_handle(sess.id, settings).encode(),
+                               handle.encode()):
+            break
+    else:
         raise LookupError("session introuvable")
     sess.revoked = True
     log_event(db, actor=user, action=Actions.USER_SESSION_REVOKED, target=user.email, ip=ip,
-              details={"before": {}, "after": {"revoked": 1}})
+              details={"before": {}, "after": {"revoked": 1, "session_ip": sess.ip,
+                                               "session_created_at": _val(sess.created_at)}})
     db.commit()
+    return sess.id
 
 
 # ------------------------------------------------------- équipes, périmètres

@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import secrets
 import string
 import threading
@@ -135,3 +136,10 @@ def password_expired(user: User, settings) -> bool:
     if user.password_changed_at is None:
         return True
     return utcnow() - user.password_changed_at > timedelta(days=settings.password_max_age_days)
+
+
+def session_handle(session_id: str, settings: Settings | None = None) -> str:
+    """Identifiant opaque (non secret) d'une session, pour l'afficher et la désigner dans une
+    requête : HMAC de l'id (hash du jeton) avec SECRET_KEY ; ne révèle ni l'id ni le jeton."""
+    key = (settings or get_settings()).secret_key.encode()
+    return hmac.new(key, b"session:" + session_id.encode(), hashlib.sha256).hexdigest()[:20]

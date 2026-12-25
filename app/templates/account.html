@@ -30,7 +30,7 @@
     <td>{% if s.current %}<span class="tag">Session actuelle</span> {% endif %}
       <form method="post" action="/account/sessions/revoke" class="inline">
         {{ csrf_field(csrf_token) }}
-        <input type="hidden" name="session_id" value="{{ s.id }}">
+        <input type="hidden" name="handle" value="{{ s.handle }}">
         <button type="submit">Révoquer</button>
       </form></td></tr>
   {% endfor %}

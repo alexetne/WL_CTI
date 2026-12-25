@@ -11,6 +11,7 @@ from app.config import Settings, get_settings
 from app.db import get_db
 from app.models import AuditLog, Role, Session, Team, User
 from app.netutil import format_network
+from app.security import session_handle
 from app.services import users as users_svc
 from app.timeutil import utcnow
 from app.web.deps import COOKIE_NAME, client_ip, current_user, render
@@ -29,7 +30,7 @@ def account(request: Request, user: User = Depends(current_user), db=Depends(get
                                     .order_by(Team.name))] if team_ids else [])
     current_id = request.state.session.id
     cutoff = utcnow() - timedelta(minutes=settings.session_idle_minutes)
-    sessions = [{"id": s.id, "created_at": s.created_at, "last_seen_at": s.last_seen_at,
+    sessions = [{"handle": session_handle(s.id, settings), "created_at": s.created_at, "last_seen_at": s.last_seen_at,
                  "ip": s.ip or "", "current": s.id == current_id}
                 for s in db.scalars(select(Session).where(
                     Session.user_id == user.id, Session.revoked.is_(False),
@@ -50,12 +51,11 @@ def account(request: Request, user: User = Depends(current_user), db=Depends(get
 
 
 @router.post("/account/sessions/revoke")
-def revoke_session(request: Request, session_id: str = Form(""),
+def revoke_session(request: Request, handle: str = Form(""),
                    user: User = Depends(current_user), db=Depends(get_db),
                    settings: Settings = Depends(get_settings)):
-    sid = session_id
     try:
-        users_svc.revoke_own_session(db, user, sid, client_ip(request, settings))
+        sid = users_svc.revoke_own_session(db, user, handle, client_ip(request, settings))
     except LookupError:
         db.refresh(user)  # le rollback du service l'a expiré ; le gabarit d'erreur le relit
         db.commit()
