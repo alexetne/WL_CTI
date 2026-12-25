@@ -126,7 +126,7 @@ def _notify_escalations(settings: Settings) -> None:
                 if entry is None or entry.escalated:
                     return
                 author = db.get(User, entry.author_id)
-                to = [u.email for u in policy.entry_responsibles(db, entry)]
+                to = [u.email for u in policy.escalation_recipients(db, entry)]
                 if not to:
                     return _warn_no_recipient("l'escalade", entry.value)
                 mailer.queue(db, to, "entry_escalated", value=entry.value, entry_id=entry.id,

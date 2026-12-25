@@ -226,3 +226,17 @@ def test_hourly_suspends_expired_account(db, make_user):
     jobs.run_hourly()
     db.refresh(u)
     assert u.state == "suspended"
+
+
+def test_escalation_goes_to_team_peers_and_admins_not_author(db, make_user, make_team):
+    t = make_team()
+    author = make_user("Responsable", teams=[t])
+    peer = make_user("Responsable", teams=[t])
+    admin = make_user(role="Admin")
+    _entry(db, author, value="10.0.0.9", kind="perm", team_id=t.id,
+           next_review_at=utcnow() - timedelta(days=30))
+    jobs.run_hourly()
+    esc = MailOutbox.subject.like("%escalad%")
+    assert _count(db, MailOutbox, MailOutbox.to_addr == peer.email.lower(), esc) == 1
+    assert _count(db, MailOutbox, MailOutbox.to_addr == admin.email.lower(), esc) == 1
+    assert _count(db, MailOutbox, MailOutbox.to_addr == author.email.lower(), esc) == 0

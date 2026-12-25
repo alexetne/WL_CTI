@@ -305,6 +305,28 @@ def entry_responsibles(db: DbSession, entry: Entry) -> list[User]:
     return _active_members_with(db, team_ids, "review.entries") or _active_admins(db)
 
 
+def escalation_recipients(db: DbSession, entry: Entry) -> list[User]:
+    """Revue dépassée (§5.2, §6.2) : Responsables de l'équipe (hors auteur) et admins actifs."""
+    team_ids = {entry.team_id} if entry.team_id is not None else set()
+    out = _active_members_with(db, team_ids, "review.entries", exclude_id=entry.author_id)
+    ids = {u.id for u in out}
+    out += [a for a in _active_admins(db) if a.id not in ids]
+    return out
+
+
+def is_active_admin(db: DbSession, user: User) -> bool:
+    return any(a.id == user.id for a in _active_admins(db))
+
+
+def sees_escalation(user: User, entry: Entry, rights: Rights, admin: bool) -> bool:
+    """Escalade affichée dans « À traiter » : mêmes personnes que `escalation_recipients`,
+    plus les détenteurs de entry.manage_all. `admin` : `is_active_admin`, calculé une fois."""
+    if admin or "entry.manage_all" in rights.perms:
+        return True
+    return ("review.entries" in rights.perms and entry.team_id is not None
+            and entry.team_id in rights.team_ids and entry.author_id != user.id)
+
+
 def user_reviewers(db: DbSession, user: User) -> list[User]:
     team_ids = {t.id for t in _teams_of(user)}
     candidates = [c for c in _active_members_with(db, team_ids, "review.users", exclude_id=user.id)

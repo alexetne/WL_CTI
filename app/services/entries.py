@@ -374,7 +374,7 @@ def todo_for(db: Session, user: User, settings: Settings | None = None) -> dict:
     reviews = [e for e in due if policy.can_confirm_review(user, e, rights)]
     escalated = db.scalars(select(Entry).where(
         Entry.status == "active", Entry.escalated.is_(True)).order_by(Entry.id)).all()
-    escalations = [e for e in escalated
-                   if user.id in {u.id for u in policy.entry_responsibles(db, e)}]
+    admin = policy.is_active_admin(db, user) if escalated else False
+    escalations = [e for e in escalated if policy.sees_escalation(user, e, rights, admin)]
     return {"expiring": expiring, "reviews": reviews, "escalations": escalations,
             "count": len(expiring) + len(reviews) + len(escalations)}

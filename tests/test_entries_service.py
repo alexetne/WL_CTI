@@ -227,7 +227,12 @@ def test_todo_for(db, settings, setup, make_user, make_team):
     p.escalated = True
     db.commit()
     todo = svc.todo_for(db, user)
-    assert len(todo["escalations"]) == 1 and todo["count"] == 3
+    # l'auteur garde sa revue due ; l'escalade va aux autres Responsables et aux admins
+    assert todo["escalations"] == [] and todo["count"] == 2
+    peer = make_user(role="Responsable", teams=[team])
+    assert [e.value for e in svc.todo_for(db, peer)["escalations"]] == ["10.10.1.2"]
+    admin = make_user(role="Admin")
+    assert [e.value for e in svc.todo_for(db, admin)["escalations"]] == ["10.10.1.2"]
     stranger = make_user(role="Contributeur", teams=[make_team()])
     assert svc.todo_for(db, stranger)["count"] == 0
 

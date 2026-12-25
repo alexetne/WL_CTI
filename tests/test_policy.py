@@ -1,7 +1,7 @@
 import ipaddress
 
 from app import policy
-from app.models import AuditLog, Entry, Role, RolePermission, Scope
+from app.models import AuditLog, Entry, Role, RolePermission, Scope, TeamMember
 from app.policy import (DEFAULT_ROLES, PERMISSIONS, can_manage_entry,
                         can_review_user, check_add, entry_responsibles,
                         is_last_active_admin, seed_roles, user_reviewers)
@@ -264,3 +264,23 @@ def test_expired_users_excluded_from_admin_and_responsible_lists(db, make_user, 
     e = Entry(value="10.1.1.1", ip_version=4, author_id=a.id, team_id=t.id,
               reason="x", kind="temp")
     assert entry_responsibles(db, e) == [a]
+
+
+def test_escalation_recipients_team_minus_author_plus_admins(db, make_user, make_team):
+    from app.policy import escalation_recipients
+    t = make_team()
+    author = make_user("Responsable", teams=[t])
+    peer = make_user("Responsable", teams=[t])
+    admin = make_user("Admin")
+    make_user("Admin", state="suspended")
+    e = Entry(value="10.1.1.1", ip_version=4, author_id=author.id, team_id=t.id,
+              reason="x", kind="perm")
+    assert escalation_recipients(db, e) == [peer, admin]
+    # auteur seul Responsable : l'escalade ne lui revient pas, elle va aux admins
+    e2 = Entry(value="10.1.1.2", ip_version=4, author_id=peer.id, team_id=None,
+               reason="x", kind="perm")
+    assert escalation_recipients(db, e2) == [admin]
+    # un admin membre de l'équipe n'est pas compté deux fois
+    db.add(TeamMember(team_id=t.id, user_id=admin.id))
+    db.commit()
+    assert escalation_recipients(db, e) == [peer, admin]
