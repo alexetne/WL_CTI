@@ -23,26 +23,32 @@ def _prune(directory: Path) -> None:
             logger.exception("suppression de l'ancienne sauvegarde %s impossible", old)
 
 
-def run(settings: Settings) -> Path:
-    """Copie la base vers DATA_DIR/backups/wl-YYYYMMDD.db, garde les 30 plus récentes, audite."""
+def run(settings: Settings) -> Path | None:
+    """Copie la base vers DATA_DIR/backups/wl-YYYYMMDD.db, garde les 30 plus récentes, audite.
+
+    Sans fichier de base (mémoire, absent) : journalise et ne fait rien."""
     source = dbmod.engine.url.database
-    if not source:
-        raise RuntimeError("sauvegarde impossible : base non fichier")
+    if not source or source == ":memory:" or not Path(source).is_file():
+        logger.error("sauvegarde impossible : fichier de base introuvable (%r)", source)
+        return None
     directory = settings.data_dir / "backups"
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / f"wl-{to_local(utcnow()):%Y%m%d}.db"
     tmp = directory / f".{target.name}.tmp"
     tmp.unlink(missing_ok=True)
-    src = sqlite3.connect(source)
     try:
-        dst = sqlite3.connect(tmp)
+        src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
         try:
-            src.backup(dst)
+            dst = sqlite3.connect(tmp)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
         finally:
-            dst.close()
+            src.close()
+        tmp.replace(target)
     finally:
-        src.close()
-    tmp.replace(target)
+        tmp.unlink(missing_ok=True)
     _prune(directory)
     with dbmod.session_scope() as db:
         log_event(db, actor=None, action=Actions.SYSTEM_BACKUP, target=target.name,

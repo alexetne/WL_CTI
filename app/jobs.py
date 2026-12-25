@@ -2,7 +2,7 @@
 (la base est en BEGIN IMMEDIATE : toute lecture tient le verrou), et n'élève jamais d'exception."""
 import logging
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -32,9 +32,14 @@ def _fmt(dt) -> str:
     return to_local(dt).strftime(_FMT)
 
 
+def _warn_no_recipient(what: str, target) -> None:
+    logger.warning("aucun destinataire actif pour %s (%s) : nouvel essai au prochain passage",
+                   what, target)
+
+
 def _recipients_for_author(db, entry: Entry) -> list[str]:
     author = db.get(User, entry.author_id)
-    if author is not None and policy._is_active(author):
+    if author is not None and policy.is_active(author):
         return [author.email]
     return [u.email for u in policy.entry_responsibles(db, entry)]
 
@@ -79,7 +84,10 @@ def _notify_expiry(settings: Settings) -> None:
                 entry = db.get(Entry, entry_id)
                 if entry is None or entry.expiry_notified_at is not None:
                     return
-                mailer.queue(db, _recipients_for_author(db, entry), "expiry_notice",
+                to = _recipients_for_author(db, entry)
+                if not to:
+                    return _warn_no_recipient("l'avis d'expiration", entry.value)
+                mailer.queue(db, to, "expiry_notice",
                              value=entry.value, date=_fmt(entry.expires_at), entry_id=entry.id)
                 entry.expiry_notified_at = utcnow()
                 log_event(db, actor=None, action=Actions.ENTRY_EXPIRY_NOTICE,
@@ -97,7 +105,10 @@ def _notify_reviews(settings: Settings) -> None:
                 if entry is None or entry.review_notified_at is not None:
                     return
                 deadline = entry.next_review_at + timedelta(days=settings.review_grace_days)
-                mailer.queue(db, _recipients_for_author(db, entry), "entry_review_due",
+                to = _recipients_for_author(db, entry)
+                if not to:
+                    return _warn_no_recipient("la revue d'entrée", entry.value)
+                mailer.queue(db, to, "entry_review_due",
                              value=entry.value, deadline=_fmt(deadline), entry_id=entry.id)
                 entry.review_notified_at = utcnow()
                 log_event(db, actor=None, action=Actions.ENTRY_REVIEW_DUE,
@@ -115,8 +126,10 @@ def _notify_escalations(settings: Settings) -> None:
                 if entry is None or entry.escalated:
                     return
                 author = db.get(User, entry.author_id)
-                mailer.queue(db, [u.email for u in policy.entry_responsibles(db, entry)],
-                             "entry_escalated", value=entry.value, entry_id=entry.id,
+                to = [u.email for u in policy.entry_responsibles(db, entry)]
+                if not to:
+                    return _warn_no_recipient("l'escalade", entry.value)
+                mailer.queue(db, to, "entry_escalated", value=entry.value, entry_id=entry.id,
                              author=author.email if author else "?")
                 entry.escalated = True
                 log_event(db, actor=None, action=Actions.ENTRY_ESCALATED,
@@ -139,17 +152,30 @@ def _notify_user_reviews(settings: Settings) -> None:
                 cycle = user.next_review_at.isoformat()
                 key = f"user_review_notified:{user.id}"
                 row = db.get(AppState, key)
-                if row is not None and row.value == cycle:
+                done = row.value if row is not None else None
+                relance_at = user.next_review_at + timedelta(
+                    days=max(1, settings.user_review_grace_days // 2))
+                if done == f"{cycle}|relance":
                     return
+                if done == f"{cycle}|open":
+                    if utcnow() < relance_at:
+                        return
+                    stage = "relance"
+                else:
+                    stage = "open"
+                if not due.reviewer_emails:
+                    return _warn_no_recipient("la revue de compte", due.email)
                 deadline = user.next_review_at + timedelta(days=settings.user_review_grace_days)
                 mailer.queue(db, list(due.reviewer_emails), "user_review_due",
-                             user_email=due.email, user_name=due.name, deadline=_fmt(deadline))
+                             user_email=due.email, user_name=due.name, deadline=_fmt(deadline),
+                             relance=stage == "relance")
+                value = f"{cycle}|{stage}"
                 if row is None:
-                    db.add(AppState(key=key, value=cycle))
+                    db.add(AppState(key=key, value=value))
                 else:
-                    row.value = cycle
+                    row.value = value
                 log_event(db, actor=None, action=Actions.USER_REVIEW_DUE, target=due.email,
-                          details={"id": due.user_id})
+                          details={"id": due.user_id, "stage": stage})
         _safe(one)
 
 
@@ -203,12 +229,19 @@ def run_daily_digest() -> None:
 
 def build_scheduler(settings: Settings) -> BackgroundScheduler:
     sched = BackgroundScheduler(timezone=settings.tz)
-    opts = dict(max_instances=1, coalesce=True)
+    opts = dict(max_instances=1, coalesce=True, misfire_grace_time=3600)
     sched.add_job(run_every_5min, IntervalTrigger(minutes=5), id="every_5min", **opts)
     sched.add_job(run_hourly, IntervalTrigger(hours=1), id="hourly", **opts)
     sched.add_job(run_mail, IntervalTrigger(minutes=1), id="mail", **opts)
-    sched.add_job(run_daily_backup, CronTrigger(hour=2, minute=0, timezone=settings.tz),
+    sched.add_job(run_daily_backup, CronTrigger(hour=1, minute=30, timezone=settings.tz),
                   id="backup", **opts)
     sched.add_job(run_daily_digest, CronTrigger(hour=8, minute=0, timezone=settings.tz),
                   id="digest", **opts)
     return sched
+
+
+def next_runs(scheduler: BackgroundScheduler | None) -> dict[str, datetime | None]:
+    """Prochaine exécution de chaque tâche (page État) ; vide sans planificateur."""
+    if scheduler is None:
+        return {}
+    return {j.id: getattr(j, "next_run_time", None) for j in scheduler.get_jobs()}

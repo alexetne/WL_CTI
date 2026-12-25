@@ -65,6 +65,9 @@ def _is_active(user: User) -> bool:
     return user.valid_until is None or user.valid_until > utcnow()
 
 
+is_active = _is_active
+
+
 def _role_permissions(db: DbSession, role_id: int) -> set[str]:
     return set(db.scalars(
         select(RolePermission.permission).where(RolePermission.role_id == role_id)))

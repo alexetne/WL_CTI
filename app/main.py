@@ -41,14 +41,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             db.close()
         jobs.run_reconcile()
         scheduler = None
+        app.state.scheduler = None
         if s.scheduler_enabled:
             scheduler = jobs.build_scheduler(s)
             scheduler.start()
+            app.state.scheduler = scheduler
         try:
             yield
         finally:
             if scheduler is not None:
                 scheduler.shutdown(wait=False)
+            app.state.scheduler = None
 
     app = FastAPI(title="WL CTI", lifespan=lifespan)
 
