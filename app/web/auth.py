@@ -47,14 +47,6 @@ def _see_other(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=303)
 
 
-# ------------------------------------------------------------------ accueil
-
-@router.get("/")
-def index(request: Request, user: User = Depends(current_user)):
-    # page provisoire, remplacée par la tâche 12
-    return render(request, "index.html")
-
-
 # ------------------------------------------------------------------- connexion
 
 @router.get("/login")

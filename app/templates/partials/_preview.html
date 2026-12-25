@@ -1,0 +1,14 @@
+{% if message %}<p class="banner error" role="alert">{{ message }}</p>{% endif %}
+{% if lines %}
+<p class="summary{% if done %} done{% endif %}"><strong>{{ summary }}</strong></p>
+<ul class="lines">
+  {% for l in lines %}
+  <li class="line {{ l.kind }}">
+    <span class="icon" aria-hidden="true">{{ l.icon }}</span><span class="sr">{{ l.label }} :</span>
+    <code>{{ l.value }}</code> <span class="why">{{ l.text }}</span>
+    {% if l.warnings %}<ul class="warns">{% for w in l.warnings %}<li>{{ w }}</li>{% endfor %}</ul>{% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% elif summary %}<p class="summary"><strong>{{ summary }}</strong></p>
+{% endif %}

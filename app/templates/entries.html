@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Entrées - WL CTI{% endblock %}
+{% block content %}
+<h1>Entrées actives <span class="muted count">({{ total }})</span></h1>
+<form method="get" action="/entries" class="filters card" role="search">
+  <label for="q" class="grow">Recherche
+    <input type="search" id="q" name="q" value="{{ filters.q }}" placeholder="IP, réseau, auteur ou justification">
+  </label>
+  <label for="kind">Type
+    <select id="kind" name="kind">
+      <option value="">Tous</option>
+      <option value="temp"{% if filters.kind == "temp" %} selected{% endif %}>Temporaires</option>
+      <option value="perm"{% if filters.kind == "perm" %} selected{% endif %}>Permanentes</option>
+    </select>
+  </label>
+  <label for="team">Équipe
+    <select id="team" name="team">
+      <option value="">Toutes</option>
+      {% for t in teams %}<option value="{{ t.id }}"{% if filters.team == t.id|string %} selected{% endif %}>{{ t.name }}</option>{% endfor %}
+    </select>
+  </label>
+  <label class="check"><input type="checkbox" name="mine" value="1"{% if filters.mine %} checked{% endif %}> Mes entrées</label>
+  <label class="check"><input type="checkbox" name="soon" value="1"{% if filters.soon %} checked{% endif %}> Expire dans moins de 7 j</label>
+  <button type="submit" class="primary">Filtrer</button>
+</form>
+{% if rows %}
+<div class="card flush" id="results">{% include "partials/_entry_table.html" %}</div>
+{% else %}
+<p class="card">Aucune entrée ne correspond.</p>
+{% endif %}
+{% if pages > 1 %}
+<nav class="pager" aria-label="Pagination">
+  {% if page > 1 %}<a href="/entries?{{ qs }}{% if qs %}&amp;{% endif %}page={{ page - 1 }}">Précédente</a>{% endif %}
+  <span>Page {{ page }} sur {{ pages }}</span>
+  {% if page < pages %}<a href="/entries?{{ qs }}{% if qs %}&amp;{% endif %}page={{ page + 1 }}">Suivante</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

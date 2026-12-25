@@ -48,7 +48,7 @@ def test_login_success_sets_cookie_and_audits(client, db, make_user):
     s = session_row(db)
     assert s.id != token and len(s.id) == 64 and s.user_id == u.id and s.csrf_token
     assert "auth.login" in actions(db)
-    assert "Accueil" in client.get("/").text
+    assert "Ajouter" in client.get("/").text
 
 
 def test_login_rotates_session_and_logout(client, db, make_user):

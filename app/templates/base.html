@@ -12,7 +12,13 @@
   <header class="topbar">
     <a class="brand" href="/">WL CTI</a>
     <nav>
-      {# emplacement de la navigation (tâches 12 à 14) #}
+      {% if user %}
+      {% set path = request.url.path %}
+      <a href="/"{% if path == "/" %} aria-current="page"{% endif %}>Ajouter</a>
+      {% if nav["entry.read"] %}<a href="/entries"{% if path.startswith("/entries") %} aria-current="page"{% endif %}>Entrées</a>{% endif %}
+      <a href="/todo"{% if path == "/todo" %} aria-current="page"{% endif %}>À traiter{% if todo_count %} <span class="badge">({{ todo_count }})</span>{% endif %}</a>
+      {% endif %}
+      {# la suite de la navigation (tâches 13 et 14) #}
       {% block nav %}{% endblock %}
     </nav>
     {% if user %}

@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}À traiter - WL CTI{% endblock %}
+{% block content %}
+<h1>À traiter</h1>
+{% set blocks = [("Expirations proches", expiring, "Rien n'expire prochainement."),
+                 ("Revues dues", reviews, "Aucune revue en attente."),
+                 ("Escalades", escalations, "Aucune entrée escaladée.")] %}
+{% for title, rows, empty in blocks %}
+<section class="card flush todo">
+  <h2>{{ title }} <span class="muted">({{ rows|length }})</span></h2>
+  {% if rows %}{% include "partials/_entry_table.html" %}{% else %}<p class="muted pad">{{ empty }}</p>{% endif %}
+</section>
+{% endfor %}
+{% endblock %}

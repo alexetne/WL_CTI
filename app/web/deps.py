@@ -22,7 +22,7 @@ from app.config import Settings, get_settings
 from app.db import get_db
 from app.models import Session, User
 from app.security import password_expired
-from app.timeutil import utcnow
+from app.timeutil import to_local, utcnow
 
 COOKIE_NAME = "wl_session"
 LAST_SEEN_THROTTLE_SECONDS = 60
@@ -41,6 +41,14 @@ def _csrf_field(token: str) -> Markup:
 
 
 templates.env.globals["csrf_field"] = _csrf_field
+
+
+def _local_dt(value) -> str:
+    """UTC naïf -> « JJ/MM/AAAA HH:MM » à l'heure locale ; vide si absent."""
+    return to_local(value).strftime("%d/%m/%Y %H:%M") if value else ""
+
+
+templates.env.filters["dt"] = _local_dt
 
 
 def sha256_hex(s: str) -> str:

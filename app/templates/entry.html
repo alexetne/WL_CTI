@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}{{ entry.value }} - WL CTI{% endblock %}
+{% block content %}
+<p><a href="/entries">&larr; Retour à la liste</a></p>
+<h1><code>{{ entry.value }}</code></h1>
+<div class="card flush">{% include "partials/_entry_table.html" %}</div>
+<section class="card">
+  <h2>Détails</h2>
+  <dl class="details">
+    <dt>Statut</dt><dd>{{ {"active": "Active", "expired": "Expirée", "removed": "Retirée"}.get(entry.status, entry.status) }}</dd>
+    <dt>Ajoutée le</dt><dd>{{ entry.created_at|dt }} par {{ r.author }}</dd>
+    {% if r.team %}<dt>Équipe</dt><dd>{{ r.team }}</dd>{% endif %}
+    <dt>Justification</dt><dd>{{ entry.reason }}</dd>
+    {% if entry.ttl_days %}<dt>Durée</dt><dd>{{ entry.ttl_days }} j</dd>{% endif %}
+    {% if entry.last_reviewed_at %}<dt>Dernière revue</dt><dd>{{ entry.last_reviewed_at|dt }}{% if reviewed_by %} par {{ reviewed_by }}{% endif %}</dd>{% endif %}
+    {% if entry.removed_at %}<dt>Retirée le</dt><dd>{{ entry.removed_at|dt }}{% if removed_by %} par {{ removed_by }}{% endif %} : {{ entry.removal_reason }}</dd>{% endif %}
+  </dl>
+</section>
+<section class="card">
+  <h2>Historique</h2>
+  {% if history %}
+  <table class="entries">
+    <thead><tr><th scope="col">Date</th><th scope="col">Acteur</th><th scope="col">Action</th><th scope="col">Détails</th></tr></thead>
+    <tbody>{% for h in history %}<tr><td>{{ h.ts|dt }}</td><td>{{ h.actor }}</td><td>{{ h.action }}</td><td class="reason">{{ h.details }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% else %}<p class="muted">Aucun historique visible avec vos droits.</p>{% endif %}
+</section>
+{% endblock %}
