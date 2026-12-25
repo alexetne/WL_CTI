@@ -87,6 +87,62 @@ Priorités, dans cet ordre :
 - **Fichier vide** : il est autorisé, puisqu'une liste vide est un état légitime. Un avertissement apparaît sur la page État. *(Mon choix.)*
 - **IPv6** : acceptée et écrite dans le même fichier. `WL_INCLUDE_IPV6=false` permet de l'exclure du fichier si le pare-feu ne la supporte pas. *(Mon choix.)*
 
+### 5.5 Contrôle d'accès : RBAC + ABAC
+**RBAC**
+- Des permissions fines, regroupées en rôles :
+  - **entrées** : `entry.read`, `entry.add`, `entry.add_permanent`, `entry.manage_own`, `entry.manage_team`, `entry.manage_all` ;
+  - **revues** : `review.entries`, `review.users` ;
+  - **logs** : `log.read_own`, `log.read_team`, `log.read_all`, `log.export` ;
+  - **utilisateurs, équipes, rôles** : `user.manage`, `team.manage`, `role.manage` ;
+  - **système** : `system.status`, `system.force_overwrite`.
+- Rôles fournis par défaut (modifiables, sauf Admin qui est verrouillé) :
+  - **Lecteur** : `entry.read`.
+  - **Contributeur** : Lecteur, plus `entry.add`, `entry.manage_own` et `log.read_own`.
+  - **Responsable** : Contributeur, plus `entry.add_permanent`, `entry.manage_team`, `review.entries`, `review.users` (sur son équipe) et `log.read_team`.
+  - **Auditeur** : `entry.read`, `log.read_all`, `log.export` et `system.status`, en lecture seule.
+  - **Admin** : toutes les permissions.
+- Un admin peut créer des rôles personnalisés en cochant des permissions.
+- Un utilisateur a **un seul rôle**. *(Mon choix, pour la simplicité.)*
+- Le dernier admin actif ne peut pas être rétrogradé ni suspendu.
+
+**ABAC**
+- **Équipes** : un utilisateur appartient à une ou plusieurs équipes. Une équipe porte des **périmètres réseau** (liste de CIDR) et, en option, un TTL max et un droit au permanent.
+- **Attributs personnels** : des périmètres ajoutés à ceux de l'équipe, un TTL max personnel, une dérogation au permanent et une date de fin de validité du compte.
+- **Périmètre effectif** = union des périmètres des équipes de l'utilisateur et de ses périmètres personnels.
+  - Un périmètre effectif vide signifie aucun ajout possible.
+  - Pour « tout autoriser », un admin saisit explicitement `0.0.0.0/0` ou `::/0`. *(Mon choix : sûr par défaut.)*
+- **TTL max effectif** = le plus permissif entre l'équipe et la personne. Le **droit au permanent** = permission `entry.add_permanent` **et** attribut (équipe ou personne) à vrai.
+- Chaque entrée porte une **équipe propriétaire**, choisie à l'ajout. Par défaut c'est la première équipe de l'auteur, et le sélecteur n'apparaît que s'il en a plusieurs.
+  - `entry.manage_team` s'applique aux entrées de ses équipes.
+- **Règles évaluées à chaque action** :
+  - l'entrée doit être **entièrement incluse** dans le périmètre effectif ;
+  - TTL ≤ TTL max ;
+  - permanent seulement si autorisé ;
+  - action sur une entrée seulement si son auteur (`manage_own`), son équipe (`manage_team`) ou `manage_all` le permet.
+- **Un refus ABAC bloque** (contrairement aux avertissements), avec un message explicite, par exemple « 10.30.0.5 hors de vos périmètres (10.20.0.0/16) ». Le refus est journalisé.
+- Toute modification de rôle, de permission, d'équipe, de périmètre ou d'attribut est journalisée avec l'avant et l'après.
+- Un module unique `policy` centralise ces décisions. Les routes et les templates ne font jamais leurs propres vérifications.
+
+### 5.6 Cycle de vie des comptes
+- **États** : `actif`, `suspendu` (avec un motif : revue non faite, inactivité, expiration, verrouillage, manuel), `désactivé` (définitif, réactivable par un admin seulement). Un compte n'est jamais supprimé.
+- **Revue imposée (recertification)** : tous les `USER_REVIEW_INTERVAL_DAYS` (90 par défaut), chaque compte doit être confirmé.
+  - La revue est faite par un Responsable d'une de ses équipes, ou par un admin. Elle donne lieu à une page « Comptes à revoir » avec **Confirmer** ou **Suspendre** en un clic.
+  - Un mail part à l'ouverture de la revue, puis une relance.
+  - Sans revue après `USER_REVIEW_GRACE_DAYS` (14 par défaut), **le compte est suspendu automatiquement**.
+  - On ne peut pas revoir son propre compte.
+- **Suspensions automatiques** :
+  - aucune connexion depuis `INACTIVITY_SUSPEND_DAYS` (90 par défaut) ;
+  - date de fin de validité atteinte ;
+  - `LOGIN_MAX_FAILURES` échecs consécutifs (verrouillage pendant `LOCKOUT_MINUTES`, ou déverrouillage par un admin).
+- **Entrées d'un compte suspendu ou désactivé** : elles restent dans le fichier. Leurs revues et notifications passent aux Responsables de l'équipe propriétaire, ou aux admins à défaut.
+- **Mots de passe** :
+  - réinitialisation par un admin : un mot de passe temporaire est affiché une seule fois à l'écran, et le changement est imposé à la connexion suivante ;
+  - **« Mot de passe oublié »** : un lien par mail, à usage unique, valable `RESET_TOKEN_MINUTES` (30 par défaut). La réponse est la même que l'email existe ou non ;
+  - politique configurable (`PASSWORD_MIN_LENGTH=12`), avec refus des 5 derniers mots de passe ;
+  - pas d'expiration périodique imposée par défaut (`PASSWORD_MAX_AGE_DAYS=0`), conformément aux recommandations ANSSI et NIST. Réglable si ta politique interne l'exige ;
+  - un changement ou une réinitialisation de mot de passe invalide les autres sessions de l'utilisateur.
+- L'utilisateur a une page **Mon compte** : changer son mot de passe, voir son rôle, ses équipes, ses périmètres effectifs et ses dernières connexions.
+
 ## 6. Conception (calls du concepteur, corrigeables)
 
 ### 6.1 Stack
@@ -96,9 +152,7 @@ Priorités, dans cet ordre :
 - Volumes : `data/` (base et sauvegardes), `logs/`, et le dossier cible du pare-feu.
 
 ### 6.2 Rôles
-- **Utilisateur** : ajoute des entrées, voit toute la liste en lecture, prolonge, confirme ou retire **ses** entrées, et voit les logs qui le concernent.
-- **Admin** : tout ce que fait l'utilisateur, plus agir sur toutes les entrées, gérer les comptes (création, désactivation, rôle, réinitialisation du mot de passe), traiter les escalades, voir tous les logs et les exporter en CSV.
-- Un compte n'est jamais supprimé, seulement désactivé, pour garder l'historique. Ses entrées restent, et ses revues et notifications passent aux admins.
+Voir 5.5 (RBAC + ABAC) et 5.6 (cycle de vie). Les escalades de revue d'entrée vont aux Responsables de l'équipe propriétaire, puis aux admins.
 
 ### 6.3 Authentification
 - Login par email et mot de passe, hashé en argon2.
@@ -108,9 +162,21 @@ Priorités, dans cet ordre :
 - Un compte créé par un admin reçoit un mot de passe temporaire et doit le changer à la première connexion.
 
 ### 6.4 Modèle de données
-- `users` : id, email, nom, rôle, hash, actif, doit_changer_mdp, créé_le.
+- `users` :
+  - identité : id, email, nom, rôle_id ;
+  - mot de passe : hash, doit_changer_mdp, mdp_changé_le ;
+  - état : état, motif_suspension ;
+  - validité et attributs : valide_jusqu_au, ttl_max_jours, peut_permanent ;
+  - connexions : dernière_connexion, échecs_consécutifs, verrouillé_jusqu_au ;
+  - revue : prochaine_revue, dernière_revue_le, dernière_revue_par ;
+  - créé_le.
+- `roles` : id, nom, verrouillé ; `role_permissions` : rôle_id, permission.
+- `teams` : id, nom, ttl_max_jours, peut_permanent ; `team_members` : team_id, user_id.
+- `scopes` : id, cidr, team_id **ou** user_id (périmètre d'équipe ou personnel).
+- `password_history` : user_id, hash, créé_le ; `reset_tokens` : hash du jeton, user_id, expire_le, utilisé_le.
+- `sessions` : id, user_id, créée_le, dernière_activité, ip, révoquée. Ce sont des sessions côté serveur, pour pouvoir les révoquer.
 - `entries` :
-  - identifiants et contenu : id, valeur normalisée, version IP, auteur, **justification (obligatoire, texte court ou n° de ticket)** ;
+  - identifiants et contenu : id, valeur normalisée, version IP, auteur, équipe_propriétaire, **justification (obligatoire, texte court ou n° de ticket)** ;
   - type et dates : type (`temp` ou `perm`), créé_le, expire_le (pour `temp`), prochaine_revue (pour `perm`), dernière_revue_le, dernière_revue_par ;
   - état : statut (`active`, `expirée`, `retirée`), retirée_le, retirée_par, motif_retrait, escaladée (booléen), notifiée_expiration (booléen).
 - `audit_log`, **en ajout seul** : id, horodatage UTC, acteur (utilisateur ou `système`), action, cible, détails (JSON), IP source.
@@ -136,7 +202,11 @@ Priorités, dans cet ordre :
 2. **Liste** : toutes les entrées actives, avec recherche (IP, CIDR, auteur, justification) et filtres (temporaire ou permanente, mes entrées, expire bientôt). Les actions par ligne (Prolonger, Retirer) sont en un clic, et le retrait demande un motif court.
 3. **À traiter** : badge dans le menu. Expirations proches et revues dues pour moi ; escalades en plus pour les admins. Boutons **Confirmer**, **Prolonger** et **Retirer** directement dans la liste.
 4. **Journal** : liste filtrable par date, acteur, action et valeur, avec export CSV.
-5. **Utilisateurs** (admin) : créer, désactiver, changer le rôle, réinitialiser le mot de passe.
+5. **Administration**, affichée selon les permissions :
+   - **Utilisateurs** : créer, modifier les attributs, suspendre, réactiver, désactiver, déverrouiller, réinitialiser le mot de passe, voir et révoquer les sessions.
+   - **Équipes et périmètres**, **Rôles et permissions** (grille à cocher).
+   - **Comptes à revoir**.
+5 bis. **Mon compte** : mot de passe, rôle, équipes, périmètres effectifs, dernières connexions. Plus **Mot de passe oublié** sur la page de connexion.
 6. **État** (bandeau en haut et page dédiée) : dernière écriture du fichier (heure, nombre de lignes, hash), mail OK ou KO, prochaine exécution des tâches.
 
 ### 6.7 Tâches planifiées
@@ -170,7 +240,7 @@ Priorités, dans cet ordre :
 - `COOKIE_SECURE=true` par défaut.
 
 ### 6.9 Configuration `.env`
-`WL_OUTPUT_DIR`, `WL_OUTPUT_FILENAME` (défaut `whitelist.txt`), `APP_BASE_URL`, `SECRET_KEY`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `SMTP_*`, `MAIL_FROM`, `EXPIRY_NOTICE_DAYS=3`, `REVIEW_INTERVAL_DAYS=90`, `REVIEW_GRACE_DAYS=14`, `WARN_PREFIX_V4=16`, `WARN_PREFIX_V6=48`, `DEFAULT_TTL_DAYS=7`, `TZ=Europe/Paris`, `WL_INCLUDE_IPV6=true`, `FEED_ENABLED=false`, `FEED_ALLOWED_IPS`, `FEED_TOKEN`, `TRUSTED_PROXIES`, `COOKIE_SECURE=true`.
+`WL_OUTPUT_DIR`, `WL_OUTPUT_FILENAME` (défaut `whitelist.txt`), `APP_BASE_URL`, `SECRET_KEY`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `SMTP_*`, `MAIL_FROM`, `EXPIRY_NOTICE_DAYS=3`, `REVIEW_INTERVAL_DAYS=90`, `REVIEW_GRACE_DAYS=14`, `WARN_PREFIX_V4=16`, `WARN_PREFIX_V6=48`, `DEFAULT_TTL_DAYS=7`, `TZ=Europe/Paris`, `WL_INCLUDE_IPV6=true`, `FEED_ENABLED=false`, `FEED_ALLOWED_IPS`, `FEED_TOKEN`, `TRUSTED_PROXIES`, `COOKIE_SECURE=true`, `USER_REVIEW_INTERVAL_DAYS=90`, `USER_REVIEW_GRACE_DAYS=14`, `INACTIVITY_SUSPEND_DAYS=90`, `LOGIN_MAX_FAILURES=5`, `LOCKOUT_MINUTES=15`, `RESET_TOKEN_MINUTES=30`, `PASSWORD_MIN_LENGTH=12`, `PASSWORD_HISTORY=5`, `PASSWORD_MAX_AGE_DAYS=0`, `SESSION_IDLE_MINUTES=60`.
 
 ### 6.10 Disponibilité
 - Un seul conteneur avec redémarrage automatique et healthcheck.
