@@ -4,7 +4,6 @@ import pytest
 
 from app.audit import Actions
 from app.models import AuditLog, Entry, Role, RolePermission
-from app.timeutil import to_local
 from app.services import entries as svc
 from app.timeutil import to_local, utcnow
 
@@ -334,3 +333,46 @@ def test_todo_manage_all_does_not_list_everything(db, setup, make_user, make_tea
     assert len(svc.todo_for(db, mate)["expiring"]) == 1
     plain = make_user(role="Contributeur", teams=[team])
     assert svc.todo_for(db, plain)["expiring"] == []
+
+
+def test_stale_reader_can_write_after_other_commit(db, setup, make_user):
+    from app import db as dbmod
+    team, user = setup
+    a = dbmod.SessionLocal()
+    b = dbmod.SessionLocal()
+    try:
+        ua = a.get(type(user), user.id)
+        ub = b.get(type(user), user.id)
+        a.query(Entry).count()  # A lit (BEGIN IMMEDIATE : verrou d'écriture pris d'emblée)
+        a.commit()  # session courte : A relâche avant que B n'écrive
+        _add(b, ub, "10.10.1.1")  # B écrit et commit
+        res = _add(a, ua, "10.10.1.2")
+        assert res[0].status == "added"
+    finally:
+        a.close()
+        b.close()
+    assert db.query(Entry).filter_by(status="active").count() == 2
+
+
+def test_concurrent_adds_from_two_threads(db, setup):
+    import threading
+    from app import db as dbmod
+    team, user = setup
+    errors = []
+
+    def run(value):
+        s = dbmod.SessionLocal()
+        try:
+            u = s.get(type(user), user.id)
+            res = _add(s, u, value)
+            assert res[0].status == "added"
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            s.close()
+
+    threads = [threading.Thread(target=run, args=(v,)) for v in ("10.10.1.1", "10.10.1.2")]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == []
+    assert db.query(Entry).filter_by(status="active").count() == 2

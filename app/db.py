@@ -31,7 +31,7 @@ def init_db(url: str) -> None:
 
     @event.listens_for(engine, "begin")
     def _begin(conn):
-        conn.exec_driver_sql("BEGIN")
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
 
     from app import models  # noqa: F401  (enregistre les tables)
     Base.metadata.create_all(engine)
