@@ -526,3 +526,30 @@ def test_startup_warning_default_base_url(caplog):
         warn_config(Settings(_env_file=None, cookie_secure=True,
                              app_base_url="https://wl.example.org"))
     assert caplog.text == ""
+
+
+def test_startup_warning_default_base_url_without_secure_cookie(caplog):
+    from app.config import Settings
+    from app.main import warn_config
+    with caplog.at_level("WARNING", logger="app.main"):
+        warn_config(Settings(_env_file=None, cookie_secure=False))
+    assert "APP_BASE_URL" in caplog.text
+
+
+def test_startup_refuses_default_or_short_secret_key(settings):
+    import pytest
+    from app.main import check_secret_key
+    for bad in ("change-me", "trop-court", "x" * 31):
+        with pytest.raises(RuntimeError, match="SECRET_KEY"):
+            check_secret_key(settings.model_copy(update={"secret_key": bad}))
+    check_secret_key(settings.model_copy(update={"secret_key": "x" * 32}))
+
+
+def test_app_does_not_start_with_default_secret_key(settings):
+    import pytest
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    bad = settings.model_copy(update={"secret_key": "change-me"})
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        with TestClient(create_app(bad)):
+            pass

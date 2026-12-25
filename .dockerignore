@@ -1,0 +1,12 @@
+.venv
+data
+logs
+.superpowers
+.git
+tests
+__pycache__
+*.pyc
+.pytest_cache
+.impeccable
+docs
+.env

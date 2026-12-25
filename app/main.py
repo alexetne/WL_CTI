@@ -27,11 +27,24 @@ from app.web.deps import is_htmx, render
 logger = logging.getLogger("app.main")
 
 
+MIN_SECRET_KEY_LENGTH = 32
+
+
+def check_secret_key(s: Settings) -> None:
+    """Refuse de démarrer avec la clé par défaut ou une clé trop courte."""
+    if s.secret_key == Settings.model_fields["secret_key"].default \
+            or len(s.secret_key) < MIN_SECRET_KEY_LENGTH:
+        raise RuntimeError(
+            f"SECRET_KEY absente, par défaut ou trop courte (minimum {MIN_SECRET_KEY_LENGTH} "
+            "caractères). Générez-en une : python -c \"import secrets;"
+            "print(secrets.token_urlsafe(48))\" puis renseignez SECRET_KEY dans .env.")
+
+
 def warn_config(s: Settings) -> None:
-    if s.cookie_secure and s.app_base_url.rstrip("/") == Settings.model_fields["app_base_url"].default:
-        logger.warning("APP_BASE_URL a encore sa valeur par défaut (%s) alors que COOKIE_SECURE "
-                       "est actif : le garde d'origine rejettera les navigateurs. "
-                       "Renseignez APP_BASE_URL.", s.app_base_url)
+    if s.app_base_url.rstrip("/") == Settings.model_fields["app_base_url"].default:
+        logger.warning("APP_BASE_URL a encore sa valeur par défaut (%s) : les liens des mails "
+                       "seront faux et, avec COOKIE_SECURE actif, le garde d'origine rejettera "
+                       "les navigateurs. Renseignez APP_BASE_URL.", s.app_base_url)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -41,6 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         s = config.get_settings()
+        check_secret_key(s)
         warn_config(s)
         s.data_dir.mkdir(parents=True, exist_ok=True)
         init_db(f"sqlite:///{s.data_dir / 'wl.db'}")

@@ -23,6 +23,7 @@ def settings(tmp_path, monkeypatch):
         wl_output_dir=tmp_path / "wl",
         scheduler_enabled=False,
         cookie_secure=False,
+        secret_key="cle-de-test-" + "x" * 32,
     )
     for d in (s.data_dir, s.log_dir, s.wl_output_dir):
         d.mkdir(parents=True, exist_ok=True)
