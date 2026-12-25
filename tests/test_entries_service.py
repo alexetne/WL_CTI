@@ -1,0 +1,232 @@
+from datetime import date, datetime, timedelta
+
+import pytest
+
+from app.audit import Actions
+from app.models import AuditLog, Entry
+from app.services import entries as svc
+from app.timeutil import utcnow
+
+
+def _file(settings):
+    return (settings.wl_output_dir / settings.wl_output_filename)
+
+
+def _count(db, action):
+    return db.query(AuditLog).filter_by(action=action).count()
+
+
+@pytest.fixture
+def setup(db, make_user, make_team):
+    team = make_team(scopes=["10.10.0.0/16"], can_permanent=True)
+    user = make_user(role="Responsable", teams=[team])
+    return team, user
+
+
+def _add(db, user, text, **kw):
+    kw.setdefault("kind", "temp")
+    kw.setdefault("ttl_days", 7)
+    kw.setdefault("until", None)
+    kw.setdefault("team_id", None)
+    kw.setdefault("reason", "test")
+    kw.setdefault("ip", "127.0.0.1")
+    return svc.add_entries(db, user, text, **kw)
+
+
+def _active(db, value, **kw):
+    return db.query(Entry).filter_by(value=value, status="active").one()
+
+
+def test_add_mixed_batch(db, settings, setup, make_user):
+    team, user = setup
+    other = make_user(role="Contributeur", teams=[team], email="other@example.com")
+    _add(db, other, "10.10.1.1")
+    res = _add(db, user, "10.10.2.0/24\n10.10.1.1\nnope\n192.168.0.1")
+    assert [r.status for r in res] == ["added", "duplicate", "invalid", "denied"]
+    assert db.query(Entry).filter_by(status="active").count() == 2
+    assert _count(db, Actions.ENTRY_ADDED) == 2  # 1 par ajout
+    assert (_count(db, Actions.ENTRY_DUPLICATE), _count(db, Actions.ENTRY_INVALID),
+            _count(db, Actions.ENTRY_DENIED)) == (1, 1, 1)
+    assert _file(settings).read_text() == "10.10.1.1\n10.10.2.0/24\n"
+    assert res[3].message and "périmètre" in res[3].message
+
+
+def test_warnings_do_not_block(db, setup, make_user, make_team):
+    t = make_team(scopes=["10.0.0.0/8"], can_permanent=True)
+    u = make_user(role="Contributeur", teams=[t])
+    res = _add(db, u, "10.0.0.0/8")
+    assert res[0].status == "added"
+    assert "BROAD" in [w.code for w in res[0].warnings]
+    assert _active(db, "10.0.0.0/8")
+
+
+def test_duplicate_message_names_author(db, setup, make_user):
+    team, user = setup
+    other = make_user(role="Contributeur", teams=[team], email="auteur@example.com")
+    _add(db, other, "10.10.1.1")
+    res = _add(db, user, "10.10.1.1")
+    assert res[0].status == "duplicate"
+    assert "auteur@example.com" in res[0].message
+    assert utcnow().strftime("%d/%m/%Y") in res[0].message
+    assert res[0].existing is not None
+
+
+def test_concurrent_duplicate_is_reported_not_duplicated(db, setup, make_user, monkeypatch):
+    team, user = setup
+    other = make_user(role="Contributeur", teams=[team], email="x@example.com")
+    _add(db, other, "10.10.1.1")
+    monkeypatch.setattr(svc, "_active_values", lambda db: [])  # la course : liste périmée
+    res = _add(db, user, "10.10.1.1\n10.10.3.3")
+    assert [r.status for r in res] == ["duplicate", "added"]
+    assert db.query(Entry).filter_by(value="10.10.1.1", status="active").count() == 1
+    assert _count(db, Actions.ENTRY_DUPLICATE) == 1
+
+
+def test_custom_date_is_end_of_day_paris(db, setup, monkeypatch):
+    _, user = setup
+    monkeypatch.setattr(svc, "utcnow", lambda: datetime(2027, 3, 1, 12, 0))
+    _add(db, user, "10.10.1.1", until=date(2027, 3, 28), ttl_days=None)
+    e = _active(db, "10.10.1.1")
+    assert e.expires_at == datetime(2027, 3, 28, 21, 59, 59)
+    assert e.ttl_days == 28
+
+
+def test_until_in_past_denied(db, setup):
+    _, user = setup
+    res = _add(db, user, "10.10.1.1\n10.10.1.2", until=date(2020, 1, 1), ttl_days=None)
+    assert [r.status for r in res] == ["denied", "denied"]
+    assert db.query(Entry).count() == 0
+
+
+def test_reason_required(db, settings, setup):
+    _, user = setup
+    with pytest.raises(ValueError, match="Justification obligatoire"):
+        _add(db, user, "10.10.1.1", reason="   ")
+    assert db.query(Entry).count() == 0 and db.query(AuditLog).count() == 0
+
+
+def test_perm_has_review_date(db, settings, setup):
+    _, user = setup
+    _add(db, user, "10.10.1.1", kind="perm", ttl_days=None)
+    e = _active(db, "10.10.1.1")
+    assert e.ttl_days is None and e.expires_at is None
+    assert abs(e.next_review_at - (utcnow() + timedelta(days=settings.review_interval_days))) < timedelta(minutes=1)
+
+
+def test_team_default_and_foreign_team(db, setup, make_team, make_user):
+    team, user = setup
+    _add(db, user, "10.10.1.1")
+    assert _active(db, "10.10.1.1").team_id == team.id
+    t2 = make_team(scopes=["10.10.0.0/16"])
+    res = _add(db, user, "10.10.1.2", team_id=t2.id)
+    assert res[0].status == "denied"
+    loner = make_user(role="Contributeur")
+    assert _add(db, loner, "10.10.1.3")[0].status == "denied"
+    admin = make_user(role="Admin")
+    assert _add(db, admin, "10.10.1.4", team_id=t2.id, kind="temp")[0].status == "denied"  # hors périmètre
+
+
+def test_preview_writes_nothing(db, setup):
+    _, user = setup
+    res = svc.preview(db, user, "10.10.1.1\nbad", kind="temp", ttl_days=7)
+    assert [r.status for r in res] == ["added", "invalid"]
+    assert db.query(Entry).count() == 0 and db.query(AuditLog).count() == 0
+
+
+def test_extend_uses_original_duration(db, setup):
+    _, user = setup
+    _add(db, user, "10.10.1.1", ttl_days=30)
+    e = _active(db, "10.10.1.1")
+    e.expires_at = utcnow() + timedelta(days=1)
+    e.expiry_notified_at = utcnow()
+    db.commit()
+    svc.extend(db, user, e, ip=None)
+    assert abs(e.expires_at - (utcnow() + timedelta(days=30))) < timedelta(minutes=1)
+    assert e.expiry_notified_at is None
+    assert _count(db, Actions.ENTRY_EXTENDED) == 1
+
+
+def test_extend_rules(db, setup, make_user, make_team):
+    team, user = setup
+    _add(db, user, "10.10.1.1")
+    _add(db, user, "10.10.1.2", kind="perm", ttl_days=None)
+    with pytest.raises(ValueError):
+        svc.extend(db, user, _active(db, "10.10.1.2"), ip=None)
+    stranger = make_user(role="Contributeur", teams=[make_team(scopes=["10.10.0.0/16"])])
+    with pytest.raises(PermissionError):
+        svc.extend(db, stranger, _active(db, "10.10.1.1"), ip=None)
+
+
+def test_extend_denied_for_other_team(db, setup, make_user, make_team):
+    team, user = setup
+    _add(db, user, "10.10.1.1")
+    other_team = make_team(scopes=["10.10.0.0/16"])
+    mgr = make_user(role="Responsable", teams=[other_team])
+    with pytest.raises(PermissionError):
+        svc.extend(db, mgr, _active(db, "10.10.1.1"), ttl_days=3, ip=None)
+
+
+def test_remove_and_review(db, settings, setup, make_user):
+    team, user = setup
+    _add(db, user, "10.10.1.1", kind="perm", ttl_days=None)
+    e = _active(db, "10.10.1.1")
+    e.escalated = True
+    e.review_notified_at = utcnow()
+    db.commit()
+    reviewer = make_user(role="Responsable", teams=[team])
+    svc.confirm_review(db, reviewer, e, ip=None)
+    assert e.escalated is False and e.review_notified_at is None
+    with pytest.raises(ValueError):
+        svc.remove(db, user, e, "  ", ip=None)
+    svc.remove(db, user, e, "plus utile", ip=None)
+    assert e.status == "removed" and _file(settings).read_text() == ""
+    assert _count(db, Actions.ENTRY_REMOVED) == 1
+
+
+def test_expire_due_removes_from_file(db, settings, setup):
+    _, user = setup
+    _add(db, user, "10.10.1.1\n10.10.1.2")
+    e = _active(db, "10.10.1.1")
+    e.expires_at = utcnow() - timedelta(minutes=1)
+    db.commit()
+    assert svc.expire_due(db, settings) == 1
+    assert e.status == "expired"
+    assert _file(settings).read_text() == "10.10.1.2\n"
+    assert _count(db, Actions.ENTRY_EXPIRED) == 1
+    assert svc.expire_due(db, settings) == 0
+
+
+def test_escalation_after_grace_not_removed(db, settings, setup):
+    _, user = setup
+    _add(db, user, "10.10.1.1", kind="perm", ttl_days=None)
+    e = _active(db, "10.10.1.1")
+    e.next_review_at = utcnow() - timedelta(days=1)
+    db.commit()
+    assert svc.due_reviews(db) == [e] and svc.due_escalations(db, settings) == []
+    e.next_review_at = utcnow() - timedelta(days=settings.review_grace_days + 1)
+    db.commit()
+    assert svc.due_escalations(db, settings) == [e]
+    assert e.status == "active" and "10.10.1.1" in _file(settings).read_text()
+
+
+def test_due_expiry_notices(db, settings, setup):
+    _, user = setup
+    _add(db, user, "10.10.1.1", ttl_days=2)
+    _add(db, user, "10.10.1.2", ttl_days=30)
+    assert [e.value for e in svc.due_expiry_notices(db, settings)] == ["10.10.1.1"]
+
+
+def test_todo_for(db, settings, setup, make_user, make_team):
+    team, user = setup
+    _add(db, user, "10.10.1.1", ttl_days=1)
+    _add(db, user, "10.10.1.2", kind="perm", ttl_days=None)
+    p = _active(db, "10.10.1.2")
+    p.next_review_at = utcnow() - timedelta(days=30)
+    db.commit()
+    assert svc.todo_for(db, user)["count"] == 2
+    p.escalated = True
+    db.commit()
+    todo = svc.todo_for(db, user)
+    assert len(todo["escalations"]) == 1 and todo["count"] == 3
+    stranger = make_user(role="Contributeur", teams=[make_team()])
+    assert svc.todo_for(db, stranger)["count"] == 0

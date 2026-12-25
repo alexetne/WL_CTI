@@ -157,6 +157,23 @@ def can_manage_entry(user: User, entry: Entry) -> bool:
     return has(user, "entry.manage_own") and entry.author_id == user.id
 
 
+def team_ids_of(user: User) -> list[int]:
+    """Ids des équipes de l'utilisateur, par id croissant."""
+    return sorted(t.id for t in _teams_of(user))
+
+
+def can_use_team(user: User, team_id: int) -> bool:
+    """Peut-il rattacher une entrée à cette équipe ?"""
+    return has(user, "entry.manage_all") or team_id in team_ids_of(user)
+
+
+def can_confirm_review(user: User, entry: Entry) -> bool:
+    if can_manage_entry(user, entry):
+        return True
+    return (has(user, "review.entries") and entry.team_id is not None
+            and entry.team_id in team_ids_of(user))
+
+
 def can_review_user(reviewer: User, target: User) -> bool:
     if reviewer.id == target.id or not _is_active(reviewer):
         return False
