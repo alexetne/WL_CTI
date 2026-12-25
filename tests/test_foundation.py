@@ -26,7 +26,7 @@ def test_active_value_unique_but_history_allowed(db, make_user, make_team):
         db.commit()
 
 
-def test_end_of_day_local_across_dst():
+def test_end_of_day_local_across_dst(settings):
     assert end_of_day_local(date(2027, 3, 28)) == datetime(2027, 3, 28, 21, 59, 59)  # CEST, UTC+2
     assert end_of_day_local(date(2027, 1, 10)) == datetime(2027, 1, 10, 22, 59, 59)  # CET, UTC+1
 
@@ -35,6 +35,8 @@ def test_settings_csv_lists(monkeypatch):
     from app.config import Settings
     monkeypatch.setenv("FEED_ALLOWED_IPS", "10.0.0.1, 10.0.0.0/24")
     monkeypatch.setenv("TRUSTED_PROXIES", "")
+    monkeypatch.delenv("TZ", raising=False)
+    monkeypatch.delenv("DEFAULT_TTL_DAYS", raising=False)
     s = Settings(_env_file=None)
     assert s.feed_allowed_ips == ["10.0.0.1", "10.0.0.0/24"]
     assert s.trusted_proxies == []

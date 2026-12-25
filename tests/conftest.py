@@ -12,10 +12,11 @@ _seq = itertools.count(1)
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
-    for k in ("FEED_ALLOWED_IPS", "TRUSTED_PROXIES"):
+    for k in ("FEED_ALLOWED_IPS", "TRUSTED_PROXIES", "TZ", "DEFAULT_TTL_DAYS"):
         monkeypatch.delenv(k, raising=False)
     s = Settings(
         _env_file=None,
+        tz="Europe/Paris",
         data_dir=tmp_path / "data",
         log_dir=tmp_path / "logs",
         wl_output_dir=tmp_path / "wl",
