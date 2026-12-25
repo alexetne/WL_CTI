@@ -552,3 +552,22 @@ def test_team_ttl_none_to_number_cannot_raise_member_limit(db, admin, make_user,
         svc.update_team(db, holder, own, ttl_max_days=3650)
     svc.update_team(db, holder, own, ttl_max_days=3)  # ne dépasse pas la limite actuelle (7)
     assert own.ttl_max_days == 3
+
+
+def test_create_user_with_teams_requires_team_manage(db, make_user, make_team):
+    make_user()
+    db.add(Role(name="Comptes seuls", locked=False))
+    db.flush()
+    rid = db.query(Role.id).filter_by(name="Comptes seuls").scalar()
+    db.add(RolePermission(role_id=rid, permission="user.manage"))
+    db.commit()
+    actor = make_user(role="Comptes seuls")
+    team = make_team()
+    lecteur = db.query(Role.id).filter_by(name="Lecteur").scalar()
+    db.commit()
+    with pytest.raises(PermissionError):
+        svc.create_user(db, actor, email="t@example.com", name="t", role_id=lecteur,
+                        team_ids=[team.id])
+    assert db.query(User).filter_by(email="t@example.com").first() is None
+    assert db.query(TeamMember).filter_by(team_id=team.id).first() is None
+    db.commit()

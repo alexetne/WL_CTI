@@ -329,3 +329,57 @@ def test_user_reviews_lists_only_reviewable(client, db, make_user, make_team):
 def test_user_reviews_forbidden_without_right(client, make_user):
     login(client, mk(make_user, role="Contributeur"))
     assert client.get("/admin/user-reviews").status_code == 403
+
+
+# ------------------------------------------- user.manage sans team.manage (fix 1)
+
+def user_manager(db, make_user):
+    mk(make_user)  # rôles par défaut
+    db.add(Role(name="Gestion des comptes", locked=False))
+    db.flush()
+    rid = db.scalar(select(Role.id).where(Role.name == "Gestion des comptes"))
+    for p in ("entry.read", "user.manage"):
+        db.add(RolePermission(role_id=rid, permission=p))
+    db.commit()
+    return mk(make_user, role="Gestion des comptes")
+
+
+def test_user_manager_without_team_manage_cannot_assign_teams(client, db, make_user, make_team):
+    team = make_team(scopes=["10.0.0.0/8"])
+    tok = login(client, user_manager(db, make_user))
+    assert 'name="team_ids"' not in client.get("/admin/users").text
+    r = client.post("/admin/users", data={
+        "csrf_token": tok, "email": "sneaky@example.com", "name": "x",
+        "role_id": str(role_id(db, "Lecteur")), "team_ids": [str(team.id)]})
+    assert r.status_code == 403
+    assert not fresh(db, User, email="sneaky@example.com")
+    assert not fresh(db, TeamMember, team_id=team.id)
+    assert all(a.target != "sneaky@example.com" for a in audit_rows(db, Actions.USER_CREATED))
+    # sans équipe : création permise
+    r = client.post("/admin/users", data={
+        "csrf_token": tok, "email": "ok@example.com", "name": "x",
+        "role_id": str(role_id(db, "Lecteur"))})
+    assert r.status_code == 200 and TEMP_RE.search(r.text)
+
+
+def test_user_manager_cannot_assign_or_touch_admin(client, db, make_user):
+    target = mk(make_user, role="Lecteur")
+    boss = admin(make_user)
+    tok = login(client, user_manager(db, make_user))
+    admin_rid = str(role_id(db, "Admin"))
+    r = client.post("/admin/users", data={"csrf_token": tok, "email": "esc@example.com",
+                                          "name": "x", "role_id": admin_rid})
+    assert r.status_code == 403 and not fresh(db, User, email="esc@example.com")
+    r = client.post(f"/admin/users/{target.id}/role", data={"csrf_token": tok,
+                                                            "role_id": admin_rid})
+    assert r.status_code == 403
+    assert fresh(db, User, id=target.id)[0].role_id == role_id(db, "Lecteur")
+    r = client.post(f"/admin/users/{boss.id}/update", data={
+        "csrf_token": tok, "name": "Pirate", "valid_until": "", "ttl_max_days": "",
+        "can_permanent": ""})
+    assert r.status_code == 403
+    r = client.post(f"/admin/users/{boss.id}/reset-password", data={"csrf_token": tok})
+    assert r.status_code == 403 and not TEMP_RE.search(r.text)
+    u = fresh(db, User, id=boss.id)[0]
+    assert u.name != "Pirate" and not u.must_change_password
+    assert not audit_rows(db, Actions.AUTH_PASSWORD_RESET_BY_ADMIN)

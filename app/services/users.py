@@ -132,6 +132,9 @@ def create_user(db: DbSession, actor: User, *, email: str, name: str, role_id: i
     _require(actor, "user.manage", "créer des comptes")
     if not policy.can_assign_role(actor, role_id):
         raise PermissionError("Vous ne pouvez pas attribuer un rôle plus privilégié que le vôtre.")
+    team_ids = list(dict.fromkeys(team_ids))
+    if team_ids and not policy.has(actor, "team.manage"):
+        raise PermissionError("Vous n'avez pas le droit d'affecter des équipes.")
     email = email.strip().lower()
     if not email:
         raise ValueError("L'adresse e-mail est obligatoire.")

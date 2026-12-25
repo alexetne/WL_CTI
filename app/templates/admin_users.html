@@ -31,7 +31,7 @@
         </select>
       </label>
     </div>
-    {% if teams %}
+    {% if teams and nav["team.manage"] %}
     <fieldset class="checks"><legend>Équipes</legend>
       {% for t in teams %}<label><input type="checkbox" name="team_ids" value="{{ t.id }}"{% if t.id|string in (form.team_ids or []) %} checked{% endif %}> {{ t.name }}</label>{% endfor %}
     </fieldset>
