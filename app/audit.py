@@ -98,6 +98,10 @@ def log_event(db, *, actor: User | None, action: str, target: str = "",
 
 @event.listens_for(SessionLocal, "after_commit")
 def _flush_jsonl(session) -> None:
+    # after_commit se déclenche aussi à la libération d'un savepoint : on
+    # n'écrit qu'au commit de la transaction la plus externe.
+    if session.get_nested_transaction() is not None:
+        return
     pending = session.info.pop(_PENDING, None)
     if not pending:
         return

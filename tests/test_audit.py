@@ -64,3 +64,30 @@ def test_unwritable_log_dir_does_not_raise(db, settings, caplog):
         db.commit()
     assert db.query(AuditLog).count() == 1
     assert any(r.name == "app.audit" for r in caplog.records)
+
+
+def test_released_savepoint_then_outer_rollback_writes_nothing(db, settings):
+    log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="a")
+    sp = db.begin_nested()
+    log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="b")
+    sp.commit()
+    db.rollback()
+    assert db.query(AuditLog).count() == 0
+    assert _lines(settings) == []
+
+    log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="x")
+    with db.begin_nested():
+        log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="y")
+    db.rollback()
+    assert db.query(AuditLog).count() == 0
+    assert _lines(settings) == []
+
+
+def test_released_savepoint_then_outer_commit_writes_once(db, settings):
+    log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="a")
+    with db.begin_nested():
+        log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="b")
+    log_event(db, actor=None, action=Actions.ENTRY_ADDED, target="c")
+    db.commit()
+    assert [l["target"] for l in _lines(settings)] == ["a", "b", "c"]
+    assert db.query(AuditLog).count() == 3
