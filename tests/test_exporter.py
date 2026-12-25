@@ -297,3 +297,74 @@ def test_reconcile_refuses_open_transaction(db, settings, make_user):
     with pytest.raises(RuntimeError, match="après commit"):
         reconcile(db, settings)
     db.rollback()
+
+
+# ---- revue finale : hors transaction, erreurs fichier ----
+def test_no_transaction_held_during_file_io(db, settings, make_user, monkeypatch):
+    from app import db as dbmod
+    from app.models import AppState
+    _entry(db, make_user(), "10.0.0.1")
+    seen = []
+    real = exporter.write_atomic
+
+    def spy(path, content):
+        seen.append(db.in_transaction())
+        other = dbmod.SessionLocal()  # une autre session peut écrire pendant l'écriture
+        try:
+            other.add(AppState(key="probe", value="1"))
+            other.commit()
+        finally:
+            other.close()
+        return real(path, content)
+
+    monkeypatch.setattr(exporter, "write_atomic", spy)
+    assert reconcile(db, settings).status == "written"
+    assert seen == [False] and not db.in_transaction()
+    assert get_state(db)["file.last_hash"] == hashlib.sha256(b"10.0.0.1\n").hexdigest()
+
+
+def test_final_commit_retried_when_locked(db, settings, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    monkeypatch.setattr(exporter.time, "sleep", lambda s: None)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OperationalError("UPDATE", {}, Exception("database is locked"))
+        exporter._set(db, "file.last_error", "x")
+    assert exporter._commit_with_retry(db, flaky) is True
+    assert len(calls) == 2 and get_state(db)["file.last_error"] == "x"
+
+
+def test_symlink_loop_is_failure(db, settings):
+    t = _target(settings)
+    loop = settings.wl_output_dir / "loop"
+    t.symlink_to(loop)
+    loop.symlink_to(t)
+    r = reconcile(db, settings)
+    assert r.status == "failed" and "lien" in r.error
+    assert _count(db, Actions.FILE_WRITE_FAILED) == 1
+
+
+def test_lock_file_error_is_failure(db, settings, monkeypatch, tmp_path):
+    not_a_dir = tmp_path / "plain-file"
+    not_a_dir.write_text("x")
+    monkeypatch.setattr(settings, "data_dir", not_a_dir)
+    calls = []
+    r = reconcile(db, settings, on_failure=lambda d, s, e: calls.append(e))
+    assert r.status == "failed" and "verrou" in r.error and calls
+    assert get_state(db)["file.last_error"] == r.error
+
+
+def test_force_result_flags(db, settings, make_user):
+    u = make_user()
+    _target(settings).write_text("1.2.3.4\n")
+    _entry(db, u, "10.0.0.1")
+    r = reconcile(db, settings, force=True, actor=u)
+    assert (r.status, r.force_logged, r.overwritten) == ("written", True, 1)
+    row = db.query(AuditLog).filter_by(action=Actions.FILE_FORCE_OVERWRITE).one()
+    assert '"status": "written"' in row.details
+    db.commit()
+    r = reconcile(db, settings, force=True, actor=u)
+    assert (r.status, r.force_logged, r.overwritten) == ("unchanged", False, 0)

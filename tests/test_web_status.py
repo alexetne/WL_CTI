@@ -225,3 +225,18 @@ def test_feed_xff_from_untrusted_peer_ignored(feed_client, settings):
     assert proxy.get("/feed/whitelist.txt",
                      headers={"X-Forwarded-For": "192.0.2.1"}).status_code == 403
     settings.trusted_proxies = []
+
+
+def test_force_overwrite_always_logged_and_banner_fresh(client, db, make_user, settings):
+    block_file(db, settings, make_user)
+    boss = mk(make_user, role="Admin")
+    tok = login(client, boss)
+    r = client.post("/status/force-overwrite", data={"csrf_token": tok, "confirm": "1"})
+    assert r.status_code == 200 and 'class="banner alert"' not in r.text
+    # second forçage : fichier déjà à jour, la confirmation est quand même journalisée
+    r = client.post("/status/force-overwrite", data={"csrf_token": tok, "confirm": "1"})
+    assert "déjà à jour" in r.text
+    rows = fresh(db, AuditLog, action=Actions.FILE_FORCE_OVERWRITE)
+    assert len(rows) == 2 and all(x.actor_id == boss.id for x in rows)
+    assert '"status": "unchanged"' in rows[-1].details and '"overwritten": 0' in rows[-1].details
+    db.commit()

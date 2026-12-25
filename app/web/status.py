@@ -12,12 +12,13 @@ from fastapi.responses import Response
 from sqlalchemy.exc import SQLAlchemyError
 
 from app import exporter, jobs, mailer
+from app.audit import Actions, log_event
 from app.config import Settings, get_settings
 from app.db import get_db
 from app.models import AppState, User
 from app.netutil import unmap_address, unmap_network
 from app.timeutil import utcnow
-from app.web.deps import client_ip, render, require
+from app.web.deps import banner_state, client_ip, render, require
 from app.web.entries import page_context
 
 logger = logging.getLogger("app.web.status")
@@ -81,14 +82,22 @@ def status(request: Request, user: User = Depends(require("system.status")), db=
 def force_overwrite(request: Request, confirm: str = Form(""),
                     user: User = Depends(require("system.force_overwrite")),
                     db=Depends(get_db), settings: Settings = Depends(get_settings)):
-    """Écrase le fichier cible malgré des lignes inconnues de la base. `reconcile` journalise
-    lui-même la confirmation (file.force_overwrite, avec l'acteur) puis l'écriture."""
+    """Écrase le fichier cible malgré des lignes inconnues de la base. La confirmation est
+    toujours journalisée (file.force_overwrite, avec l'acteur et le résultat) : par `reconcile`
+    quand il a écrasé des lignes inconnues, sinon ici."""
     if confirm != "1":
         return _status_page(request, db, user, settings,
                             "Cochez « je confirme » pour écraser le fichier.")
     db.commit()  # reconcile() exige une session sans transaction
     result = exporter.reconcile(db, settings, force=True, actor=user,
                                 on_failure=mailer.alert_file_failure)
+    if not result.force_logged:
+        log_event(db, actor=user, action=Actions.FILE_FORCE_OVERWRITE,
+                  ip=client_ip(request, settings),
+                  details={"status": result.status, "overwritten": result.overwritten,
+                           "lines": result.lines, "error": result.error or None})
+        db.commit()
+    request.state.banner = banner_state(db)  # le bandeau reflète le nouvel état du fichier
     if result.status == "written":
         return _status_page(request, db, user, settings,
                             ok=f"Fichier réécrit ({result.lines} ligne(s)).")
