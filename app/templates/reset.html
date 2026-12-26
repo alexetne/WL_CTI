@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Nouveau mot de passe - WL CTI{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Nouveau mot de passe</h1>
+  {% if errors %}<ul class="error" role="alert">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+  {% if dead %}
+  <p><a href="/forgot">Demander un nouveau lien</a></p>
+  {% else %}
+  <form method="post">
+    <label>Nouveau mot de passe
+      <input type="password" name="new_password" autocomplete="new-password" required autofocus>
+    </label>
+    <label>Confirmation
+      <input type="password" name="confirm_password" autocomplete="new-password" required>
+    </label>
+    <button type="submit">Enregistrer</button>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}

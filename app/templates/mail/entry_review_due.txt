@@ -1,0 +1,7 @@
+[WL CTI] Revue à faire : {{ value }}
+Bonjour,
+
+L'entrée {{ value }} doit être revue avant le {{ deadline }}. Sans confirmation, elle sera escaladée aux administrateurs.
+
+Pour la confirmer, connectez-vous :
+{{ base_url }}/entries/{{ entry_id }}

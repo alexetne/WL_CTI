@@ -1,0 +1,46 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        UID: ${WL_UID:-1000}
+        GID: ${WL_GID:-1000}
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Par défaut, joignable seulement depuis l'hôte (ou via caddy). Voir README pour l'ouvrir.
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ${WL_HOST_OUTPUT_DIR:?définir WL_HOST_OUTPUT_DIR dans .env}:/out
+    networks:
+      - wl
+
+  # Optionnel : docker compose --profile tls up -d
+  caddy:
+    image: caddy:2
+    profiles: ["tls"]
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${WL_DOMAIN:-localhost} --to app:8000
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+    networks:
+      wl:
+        ipv4_address: 172.28.0.10
+
+networks:
+  wl:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:

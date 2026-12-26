@@ -1,0 +1,48 @@
+<div id="add-zone">
+{% if not can_add %}
+<section class="card"><h1>Ajouter</h1>
+  <p>Vous n'avez pas le droit d'ajouter des entrées. Vous pouvez <a href="/entries">consulter la liste</a>.</p>
+</section>
+{% else %}
+<section class="card add">
+  <h1>Ajouter à la liste blanche</h1>
+  {# l'aperçu est déclenché par un conteneur et non par le <form> : htmx valide un <form> avant
+     d'envoyer, et la justification (required) vide bloquerait l'aperçu en direct #}
+  <div hx-post="/validate" hx-trigger="input changed delay:300ms" hx-include="#add-form" hx-sync="this:replace"
+       hx-target="#preview" hx-swap="innerHTML">
+  <form method="post" action="/entries" id="add-form">
+    {{ csrf_field(csrf_token) }}
+    <label for="values">Adresses IP ou réseaux (une par ligne, vous pouvez coller une liste)</label>
+    <textarea id="values" name="values" rows="5" autofocus spellcheck="false" autocomplete="off"
+              placeholder="10.10.20.0/24&#10;10.23.23.2">{{ form['values'] }}</textarea>
+    <fieldset class="chips">
+      <legend>Durée</legend>
+      {% for c in chips %}
+      <span class="chip">
+        <input type="radio" name="ttl" id="ttl-{{ c.value }}" value="{{ c.value }}"{% if c.checked %} checked{% endif %}{% if c.disabled %} disabled{% endif %}>
+        <label for="ttl-{{ c.value }}"{% if c.title %} title="{{ c.title }}"{% endif %}>{{ c.label }}</label>
+      </span>
+      {% endfor %}
+      <input type="date" name="until" id="until" aria-label="Date d'expiration" value="{{ form.until }}"
+             min="{{ until_min }}"{% if until_max %} max="{{ until_max }}"{% endif %}>
+    </fieldset>
+    <div class="row2">
+      <label for="reason" class="grow">Justification
+        <input type="text" id="reason" name="reason" required maxlength="300" value="{{ form.reason }}" autocomplete="off">
+      </label>
+      {% if teams %}
+      <label for="team_id">Équipe
+        <select id="team_id" name="team_id">
+          {% for t in teams %}<option value="{{ t.id }}"{% if form.team_id == t.id|string %} selected{% endif %}>{{ t.name }}</option>{% endfor %}
+        </select>
+      </label>
+      {% endif %}
+      <button type="submit" class="primary" hx-post="/entries" hx-target="#add-zone" hx-swap="outerHTML"
+              hx-disabled-elt="this">Ajouter</button>
+    </div>
+  </form>
+  </div>
+  <div id="preview" aria-live="polite">{% include "partials/_preview.html" %}</div>
+</section>
+{% endif %}
+</div>

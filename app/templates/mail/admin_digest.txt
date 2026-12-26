@@ -1,0 +1,10 @@
+[WL CTI] Digest des dernières 24 h
+Bonjour,
+
+Activité des dernières 24 heures :
+{% for g in groups %}
+{{ g.label }} : {{ g.count }}
+{% for line in g.lines %}  - {{ line }}
+{% endfor %}{% if g.more %}  - … et {{ g.more }} autre(s)
+{% endif %}{% endfor %}
+Détail : {{ base_url }}/logs

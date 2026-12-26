@@ -1,0 +1,40 @@
+<tr id="entry-{{ r.id }}" class="{% if r.status != 'active' %}inactive{% endif %}">
+  <td><a href="/entries/{{ r.id }}"><code>{{ r.value }}</code></a>
+    {% if r.status != 'active' %}<span class="tag muted">{{ "Retirée" if r.status == "removed" else "Expirée" }}</span>{% endif %}
+    {% if r.escalated %}<span class="tag danger">Escaladée</span>{% endif %}</td>
+  <td>{% if r.kind == "perm" %}<span class="tag">Permanente</span>{% else %}<span class="tag">Temporaire</span>{% endif %}</td>
+  <td>{{ r.author }}{% if r.team %}<br><span class="muted">{{ r.team }}</span>{% endif %}</td>
+  <td class="reason">{{ r.reason }}</td>
+  <td>
+    {% if r.kind == "temp" %}
+      {% if r.expires_at %}<span{% if r.soon %} class="soon"{% endif %}>{{ r.expires_at|dt }}</span>{% if r.days_left is not none %}<br><span class="muted">dans {{ r.days_left }} j</span>{% endif %}{% endif %}
+    {% else %}
+      {% if r.next_review_at %}Revue : <span{% if r.review_due %} class="soon"{% endif %}>{{ r.next_review_at|dt }}</span>{% endif %}
+    {% endif %}
+  </td>
+  <td class="actions">
+    {% if r.can_review %}
+    <form method="post" action="/entries/{{ r.id }}/review" hx-post="/entries/{{ r.id }}/review" hx-target="#entry-{{ r.id }}" hx-swap="outerHTML">
+      {{ csrf_field(csrf_token) }}<button type="submit" class="primary small">Confirmer</button>
+    </form>
+    {% endif %}
+    {% if r.can_extend %}
+    <form method="post" action="/entries/{{ r.id }}/extend" hx-post="/entries/{{ r.id }}/extend" hx-target="#entry-{{ r.id }}" hx-swap="outerHTML">
+      {{ csrf_field(csrf_token) }}
+      <select name="ttl" aria-label="Durée de prolongation pour {{ r.value }}">
+        <option value="">Durée d'origine{% if r.ttl_days %} ({{ r.ttl_days }} j){% endif %}</option>
+        {% for o in extend_options %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}
+      </select>
+      <button type="submit" class="small">Prolonger</button>
+    </form>
+    {% endif %}
+    {% if r.can_remove %}
+    <form method="post" action="/entries/{{ r.id }}/remove" hx-post="/entries/{{ r.id }}/remove" hx-target="#entry-{{ r.id }}" hx-swap="outerHTML">
+      {{ csrf_field(csrf_token) }}
+      <input type="text" name="reason" required maxlength="300" placeholder="Motif du retrait" aria-label="Motif du retrait de {{ r.value }}">
+      <button type="submit" class="danger small">Retirer</button>
+    </form>
+    {% endif %}
+    {% if r.msg %}<p class="rowmsg {{ r.msg_kind }}" role="status">{{ r.msg }}</p>{% endif %}
+  </td>
+</tr>

@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Mon compte - WL CTI{% endblock %}
+{% block content %}
+<h1>Mon compte</h1>
+<section class="card">
+  <dl class="details">
+    <dt>Nom</dt><dd>{{ user.name }}</dd>
+    <dt>Courriel</dt><dd>{{ user.email }}</dd>
+    <dt>Rôle</dt><dd>{{ role }}</dd>
+    <dt>Équipes</dt><dd>{% if teams %}{{ teams|join(", ") }}{% else %}<span class="muted">aucune</span>{% endif %}</dd>
+    <dt>Périmètres effectifs</dt><dd>{% if scopes %}{% for s in scopes %}<code>{{ s }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="muted">aucun : vous ne pouvez pas ajouter d'entrée</span>{% endif %}</dd>
+    <dt>Durée maximale</dt><dd>{% if ttl_max is none %}illimitée{% else %}{{ ttl_max }} jours{% endif %}</dd>
+    <dt>Entrées permanentes</dt><dd>{% if permanent %}autorisées{% else %}non autorisées{% endif %}</dd>
+    <dt>Mot de passe</dt><dd><a href="/account/password">Changer mon mot de passe</a></dd>
+  </dl>
+</section>
+<section class="card flush">
+  <h2>Dernières connexions</h2>
+  {% if logins %}
+  <table class="entries"><thead><tr><th>Date</th><th>IP</th></tr></thead><tbody>
+  {% for l in logins %}<tr><td>{{ l.ts|dt }}</td><td>{{ l.ip }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% else %}<p class="muted pad">Aucune connexion enregistrée.</p>{% endif %}
+</section>
+<section class="card flush">
+  <h2>Sessions actives</h2>
+  <table class="entries"><thead><tr><th>Ouverte le</th><th>Dernière activité</th><th>IP</th><th></th></tr></thead><tbody>
+  {% for s in sessions %}
+  <tr><td>{{ s.created_at|dt }}</td><td>{{ s.last_seen_at|dt }}</td><td>{{ s.ip }}</td>
+    <td>{% if s.current %}<span class="tag">Session actuelle</span> {% endif %}
+      <form method="post" action="/account/sessions/revoke" class="inline">
+        {{ csrf_field(csrf_token) }}
+        <input type="hidden" name="handle" value="{{ s.handle }}">
+        <button type="submit">Révoquer</button>
+      </form></td></tr>
+  {% endfor %}
+  </tbody></table>
+</section>
+{% endblock %}

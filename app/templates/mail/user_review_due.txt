@@ -1,0 +1,6 @@
+[WL CTI] {% if relance is defined and relance %}Rappel : {% endif %}Revue de compte à faire : {{ user_email }}
+Bonjour,
+
+Le compte de {{ user_name }} ({{ user_email }}) doit être revu avant le {{ deadline }}. Sans confirmation, il sera suspendu.
+
+{{ base_url }}/admin/user-reviews

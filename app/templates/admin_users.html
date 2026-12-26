@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Utilisateurs - WL CTI{% endblock %}
+{% block content %}
+<h1>Utilisateurs <span class="muted count">({{ rows|length }})</span></h1>
+{% if created %}
+<div class="secret" role="status">
+  <p>Compte <a href="/admin/users/{{ created.id }}">{{ created.email }}</a> créé. Mot de passe temporaire, affiché <strong>une seule fois</strong> : <code id="temp-password">{{ created.temp_password }}</code></p>
+  <p class="muted">Transmettez-le à l'utilisateur par un autre canal que le mail : il devra le changer à la première connexion. Le mail de création ne le contient pas.</p>
+</div>
+{% endif %}
+{% if message %}<div class="banner error" role="alert">{{ message }}</div>{% endif %}
+<details class="card"{% if message %} open{% endif %}>
+  <summary><strong>Créer un compte</strong></summary>
+  <form method="post" action="/admin/users">
+    {{ csrf_field(csrf_token) }}
+    <div class="formgrid">
+      <label>Adresse e-mail <input type="email" name="email" required value="{{ form.email or '' }}"></label>
+      <label>Nom <input type="text" name="name" required value="{{ form.name or '' }}"></label>
+      <label>Rôle
+        <select name="role_id" required>
+          {% for r in roles %}<option value="{{ r.id }}"{% if form.role_id == r.id|string %} selected{% endif %}>{{ r.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>Fin de validité <input type="date" name="valid_until" value="{{ form.valid_until or '' }}"></label>
+      <label>TTL max personnel (jours) <input type="number" min="1" name="ttl_max_days" value="{{ form.ttl_max_days or '' }}"></label>
+      <label>Entrées permanentes
+        <select name="can_permanent">
+          <option value="">Selon l'équipe</option>
+          <option value="1"{% if form.can_permanent == "1" %} selected{% endif %}>Autorisées</option>
+          <option value="0"{% if form.can_permanent == "0" %} selected{% endif %}>Refusées</option>
+        </select>
+      </label>
+    </div>
+    {% if teams and nav["team.manage"] %}
+    <fieldset class="checks"><legend>Équipes</legend>
+      {% for t in teams %}<label><input type="checkbox" name="team_ids" value="{{ t.id }}"{% if t.id|string in (form.team_ids or []) %} checked{% endif %}> {{ t.name }}</label>{% endfor %}
+    </fieldset>
+    {% endif %}
+    <button type="submit" class="primary">Créer</button>
+  </form>
+</details>
+<form method="get" action="/admin/users" class="filters card" role="search">
+  <label for="state">État
+    <select id="state" name="state">
+      <option value="">Tous</option>
+      {% for k, label in states.items() %}<option value="{{ k }}"{% if state == k %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select>
+  </label>
+  <button type="submit">Filtrer</button>
+</form>
+{% if rows %}
+<div class="card flush">
+<table class="entries">
+  <thead><tr><th>Compte</th><th>Rôle</th><th>Équipes</th><th>État</th><th>Dernière connexion</th></tr></thead>
+  <tbody>
+  {% for u in rows %}
+  <tr{% if u.state != "active" %} class="inactive"{% endif %}>
+    <td><a href="/admin/users/{{ u.id }}">{{ u.email }}</a><br><span class="muted">{{ u.name }}</span></td>
+    <td>{{ u.role }}</td>
+    <td>{{ u.teams|join(", ") }}</td>
+    <td>{{ u.state_label }}{% if u.reason %} <span class="muted">({{ u.reason }})</span>{% endif %}{% if u.locked %} <span class="tag danger">Verrouillé</span>{% endif %}</td>
+    <td>{{ u.last_login_at|dt }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="card">Aucun compte.</p>
+{% endif %}
+{% endblock %}

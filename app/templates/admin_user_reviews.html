@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Comptes à revoir - WL CTI{% endblock %}
+{% block content %}
+<h1>Comptes à revoir <span class="muted count">({{ rows|length }})</span></h1>
+{% if flash_msg %}<div class="banner {{ 'ok' if flash_kind == 'ok' else 'error' }}" role="status">{{ flash_msg }}</div>{% endif %}
+<p class="muted">Sans revue dans le délai de grâce, le compte est suspendu automatiquement. Vous ne voyez que les comptes que vous pouvez revoir.</p>
+{% if rows %}
+<div class="card flush">
+<table class="entries">
+  <thead><tr><th>Compte</th><th>Rôle</th><th>Équipes</th><th>Revue due depuis</th><th>Dernière connexion</th><th></th></tr></thead>
+  <tbody>
+  {% for r in rows %}{% include "partials/_review_row.html" %}{% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}
+<p class="card">Aucun compte à revoir.</p>
+{% endif %}
+{% endblock %}

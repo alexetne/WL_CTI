@@ -1,0 +1,7 @@
+[WL CTI] Expiration proche : {{ value }}
+Bonjour,
+
+L'entrée {{ value }} expire le {{ date }}.
+
+Pour la prolonger ou la retirer, connectez-vous :
+{{ base_url }}/entries/{{ entry_id }}

@@ -1,0 +1,6 @@
+[WL CTI] Entrée escaladée : {{ value }}
+Bonjour,
+
+L'entrée {{ value }} (auteur : {{ author }}) n'a pas été revue à temps et est escaladée aux administrateurs.
+
+{{ base_url }}/entries/{{ entry_id }}
